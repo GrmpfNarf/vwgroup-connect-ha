@@ -46,6 +46,7 @@ from .screen import (
     find_node_for,
     find_overlay,
     find_rate_limit_banner,
+    find_offline_banner,
     find_sync_age,
     has_anchor,
     parse_ui_dump,
@@ -331,6 +332,7 @@ class CompanionChannel:
         self._limit_seen_kind: str | None = None  # of the last limit on screen
         self._limit_probe_at: float = 0.0  # wall clock of the trip or last probe
         self._source_data_age_s: float | None = None  # from the app's sync line
+        self._internet_connected: bool | None = None  # False = no-internet banner
         # #968 — when the car last sent the app data, from the same line read
         # through the app's own translation tables. Newest estimate wins.
         self._seen_at: datetime | None = None
@@ -556,6 +558,14 @@ class CompanionChannel:
         """
         return self._source_data_age_s
 
+    @property
+    def internet_connected(self) -> bool | None:
+        """False while the overview shows the car's no-internet banner.
+
+        None until an overview was read, and for a brand without the banner.
+        """
+        return self._internet_connected
+
     def reset_cooldown(self) -> None:
         """Clear any failure/rate-limit backoff (a user-initiated retry).
 
@@ -675,6 +685,8 @@ class CompanionChannel:
         # the CAR's data is (ckomma #22, separate from connector health).
         self._consecutive_failures = 0
         self._source_data_age_s = find_sync_age(nodes, self._preset)
+        banner = find_offline_banner(nodes, self._preset)
+        self._internet_connected = None if banner is None else not banner
         fields = read_fields(nodes, self._preset)
         if self._preset.brand == "volkswagen":
             fields.update(read_battery_resources(nodes, self._app_strings))

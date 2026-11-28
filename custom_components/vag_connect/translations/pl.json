@@ -1892,6 +1892,9 @@
       }
     },
     "binary_sensor": {
+      "app_internet_connected": {
+        "name": "Połączenie z internetem"
+      },
       "mbb_two_way_available": {
         "name": "MBB dwukierunkowy dostępny"
       },
