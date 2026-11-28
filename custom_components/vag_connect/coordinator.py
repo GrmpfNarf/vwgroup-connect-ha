@@ -43,10 +43,14 @@ from .const import (
     CONF_PASSWORD,
     CONF_READ_ONLY,
     CONF_SCAN_INTERVAL,
+    CONF_STALE_THRESHOLD_HOURS,
     CONF_SPIN,
     CONF_SPIN_BY_VIN,
     CONF_USERNAME,
     DEFAULT_SCAN_INTERVAL,
+    DEFAULT_STALE_THRESHOLD_HOURS,
+    MAX_STALE_THRESHOLD_HOURS,
+    MIN_STALE_THRESHOLD_HOURS,
     DOMAIN,
     EVENT_PUSH,
     advised_scan_interval_from_budget,
@@ -167,7 +171,10 @@ def _values_moved(
 #: Side maps that describe WHERE a snapshot value came from and WHEN the car
 #: captured it. They are ordinary keys in the snapshot dict, which is why the
 #: gap-fill below has to treat them specially.
-_PROVENANCE_MAPS = ("field_sources", "field_captured_ts", "field_source_leaf")
+_PROVENANCE_MAPS = (
+    "field_sources", "field_captured_ts", "field_source_leaf", "field_carried_since",
+    "field_captured_inherited",
+)
 
 
 def _release_held(data: dict[str, Any], keys: list[str]) -> None:
@@ -248,6 +255,8 @@ def _gap_fill_from_export(
     if released:
         _release_held(current, released)
     for name in _PROVENANCE_MAPS:
+        if name == "field_carried_since":
+            continue  # #1917 — a carried mark is rebuilt per poll, never imported
         source = hist.get(name)
         if not isinstance(source, dict):
             continue
@@ -385,6 +394,14 @@ def _has_live_contributor(data: dict[str, Any]) -> bool:
     )
 
 
+# Stamps that exist for the diagnostics only (#1881). The age verdict takes the
+# NEWEST stamp of the map, so a fresh climate stamp beside an 82 h odometer
+# would make the whole car read as fresh. They stay in ``field_captured_ts``
+# (the per-sensor ``data_captured_at`` attribute and the diagnostics dump read
+# them) and are left out here.
+_AGE_IGNORED_STAMPS = frozenset({"climatisation_state", "climatisation_reason"})
+
+
 def _capture_age_s(data: dict[str, Any]) -> float | None:
     """Seconds since the car itself captured the data, or None.
 
@@ -449,6 +466,7 @@ def _capture_age_s(data: dict[str, Any]) -> float | None:
                 k: v for k, v in stamps.items()
                 if not is_held_source(owners.get(k))
             }
+        stamps = {k: v for k, v in stamps.items() if k not in _AGE_IGNORED_STAMPS}
         # No emptiness test on the map itself: it would be redundant. An empty
         # map and a map whose every stamp is unparseable both yield an empty
         # ``ages``, and the guard below already falls through for that — a
@@ -478,11 +496,21 @@ def _capture_age_s(data: dict[str, Any]) -> float | None:
             # ``last_seen_at`` of ~16.3 h from a live channel, so the verdict
             # dated the whole merged vehicle at 82 h.
             #
-            # Why the map is always the batch clock: ``field_captured_ts`` is
-            # WRITTEN in exactly one module, the EU Data Act mapper, and it
-            # records a stamp for seven values at most (battery level, odometer,
-            # range, target charge level, charging state, plug state, fuel
-            # level). ``last_seen_at`` is written by eight channels. So a stamp
+            # Why the map is mostly the batch clock: ``field_captured_ts`` is
+            # written by the EU Data Act mapper for the values it asks to record
+            # (battery level, odometer, range, target charge level, charging
+            # and plug state, fuel level, closures and a few more). The climate
+            # state and reason are stamped too (#1881) but are left out of the
+            # age verdict above. The vw.de status mappers stamp their values
+            # with the body's ``carCapturedTimestamp`` as well. While that live
+            # channel contributes, the branch below compares those stamps with
+            # the live clock like the others. After the channel stops answering,
+            # ``reconcile`` carries its values forward. Of those, only the battery
+            # level keeps its stamp (the car's own capture time, so it never makes
+            # the car look fresher than it is); the other carried values lose
+            # theirs and drop out of the map. Values a one-time export filled in
+            # are a separate case and keep their stamp when carried (#1780).
+            # ``last_seen_at`` is written by eight channels. So a stamp
             # from the map may only override ``last_seen_at`` when that clock is
             # itself batch; where a live channel contributed, the fresher of the
             # two wins. The original portal-only case is untouched, because
@@ -601,6 +629,23 @@ _DROP_RETRY_MAX_STREAK = 3
 _DROP_ANCHOR_ADVANCE_S = 1.0
 
 
+def _retry_5xx_snapshot(client: Any) -> dict[str, Any]:
+    """#1973 — the client's 5xx retry memory for the vehicle cache, or ``{}``.
+
+    A brand client without the memory (Porsche, VW NA, companion), a double, or
+    a failing export all give ``{}``: this runs inside the debounced save and
+    must never stop the vehicle snapshot from being written.
+    """
+    export = getattr(client, "export_5xx_memory", None)
+    if not callable(export):
+        return {}
+    try:
+        out = export()
+    except Exception:  # noqa: BLE001
+        return {}
+    return out if isinstance(out, dict) else {}
+
+
 def _drop_anchor_advanced(
     previous: datetime | None, current: datetime | None,
 ) -> bool:
@@ -689,7 +734,8 @@ def _is_selfhealing_poll_error(err: object) -> bool:
       with ``status >= 500``), or
     - a status-0 transient NETWORK error — DNS timeout / connection refused /
       mid-stream disconnect — which ``base._request`` tags ``"transient:"`` in the
-      ``APIError`` body AFTER exhausting its own retries. (#814 was exactly a
+      ``APIError`` body after its own retries, or at once for a call that is
+      sent once (a command, #2241). (#814 was exactly a
       "Timeout while contacting DNS servers" on a user's Home Assistant host.)
     - a 429 (#933) — either the backend throttling us or, more often, our OWN
       client-side account cooldown, which ``base._request`` raises as a
@@ -761,6 +807,13 @@ def _is_selfhealing_poll_error(err: object) -> bool:
 # couple of poll cycles (VW reflects a command in ~10-60 s), short enough that a
 # command that silently didn't take effect self-corrects within a few minutes.
 _OPTIMISTIC_HOLD_SECONDS = 150.0
+
+# Reverse-geocoded parking address (_compose_parking_location). Countries that
+# write the street before the house number ("Main Street 12"); #2199 added "pl".
+_ROAD_HOUSE_COUNTRIES = frozenset({"de", "at", "ch", "li", "pl"})
+# #2199 — countries whose parking locality is the town, not the suburb or
+# neighbourhood #1219 prefers, with the address as "<postcode> <town>, <street>".
+_TOWN_FIRST_COUNTRIES = frozenset({"pl"})
 
 # Minimum interval enforced by Audi/VW connector (Sekunden)
 _CC_MIN_INTERVAL_S = 180
@@ -1784,6 +1837,20 @@ def _self_update_entry(
     coordinator.hass.config_entries.async_update_entry(entry, **kwargs)
 
 
+def _clear_carried_marker(vehicle: dict[str, Any], key: str) -> None:
+    """#1917 — the official overlay runs after ``reconcile()`` and sets a value
+    of its own; it takes the "carried" mark off that field, because
+    ``reconcile()`` built the map before that value existed."""
+    marks = vehicle.get("field_carried_since")
+    if not isinstance(marks, dict) or key not in marks:
+        return
+    rest = {k: v for k, v in marks.items() if k != key}
+    if rest:
+        vehicle["field_carried_since"] = rest
+    else:
+        vehicle.pop("field_carried_since", None)
+
+
 class VagConnectCoordinator(DataUpdateCoordinator):
     """Coordinates vehicle data via own CARIAD API client (direct async polling).
 
@@ -1952,18 +2019,18 @@ class VagConnectCoordinator(DataUpdateCoordinator):
 
     async def async_setup(self) -> bool:
         """Authenticate and fetch initial vehicle data via own CARIAD client."""
+        # #1848 — set when setup went on via volkswagen.de after the main
+        # sign-in was refused; async_setup_entry reports it after setup.
+        self.primary_refusal_reason: str | None = None
+        # #1848 — the error behind a setup that returns False, so
+        # async_setup_entry can tell a server outage from "no vehicles".
+        self.setup_failure: Exception | None = None
         from homeassistant.helpers.aiohttp_client import async_get_clientsession  # noqa: PLC0415
         from .cariad import CariadClientFactory  # noqa: PLC0415
         from .cariad.exceptions import (  # noqa: PLC0415
             AuthenticationError,
             DeviceLoginExpiredError,
-            EmailTwoFactorRequiredError,
-            EuropeAttestationError,
-            PortalInteractionRequiredError,
             PortalSessionExpiredError,
-            TermsAndConditionsError,
-            MarketingConsentError,
-            TwoFactorRequiredError,
             TokenRefreshRetryError,
             RateLimitError,
             UpstreamUnavailableError,
@@ -2304,6 +2371,20 @@ class VagConnectCoordinator(DataUpdateCoordinator):
                     self._drop_anchor_high_water.isoformat(),
                     self._drop_overdue_streak, _DROP_RETRY_MAX_STREAK,
                 )
+            # #1973 — restore the 5xx retry memory the same defensive way.
+            _restore_5xx = getattr(self._cariad_client, "restore_5xx_memory", None)
+            if callable(_restore_5xx):
+                try:
+                    _n_5xx = _restore_5xx(
+                        cached.get("retry_5xx"),  # 5xx-restore
+                    )
+                except Exception:  # noqa: BLE001
+                    _n_5xx = 0
+                if isinstance(_n_5xx, int) and _n_5xx > 0:
+                    _LOGGER.debug(
+                        "Restored the 5xx retry memory for %d endpoint(s) — "
+                        "a restart no longer refills it (#1973)", _n_5xx,
+                    )
             # #1878 — only resurrect the VEHICLE snapshot (SoC / position / …)
             # when it belongs to THIS entry's current account. A reauth onto a
             # different account keeps the same entry id, so the stored snapshot
@@ -2612,13 +2693,23 @@ class VagConnectCoordinator(DataUpdateCoordinator):
                     "data_act_portal", "website_authproxy",
                 )
             )
+            # #1848 — a refused main sign-in no longer takes a healthy
+            # volkswagen.de channel down with it, see _may_continue_on_vwde.
+            primary_refusal: AuthenticationError | None = None
             if persisted is None or persisted_is_portal:
-                await self._cariad_client.authenticate()
-                # v2.14.3 — the website-authproxy login rotates the cookie jar;
-                # persist the fresh cookies back so the NEXT setup/restart
-                # resumes the session (and keeps skipping the OTP prompt).
-                # Guarded so it only ever touches website-authproxy entries.
-                self._persist_website_cookies()
+                try:
+                    await self._cariad_client.authenticate()
+                except AuthenticationError as err:
+                    if not self._may_continue_on_vwde(err, persisted):
+                        raise
+                    primary_refusal = err
+                else:
+                    # v2.14.3 — the website-authproxy login rotates the cookie
+                    # jar; persist the fresh cookies back so the NEXT
+                    # setup/restart resumes the session (and keeps skipping the
+                    # OTP prompt). Guarded so it only ever touches
+                    # website-authproxy entries.
+                    self._persist_website_cookies()
             else:
                 _LOGGER.debug(
                     "VW Group Connect: using persisted IDK tokens for %s "
@@ -2629,6 +2720,31 @@ class VagConnectCoordinator(DataUpdateCoordinator):
             # AFTER the primary authenticate, so the per-poll merge has it.
             # No-op when none configured; fail-soft (primary unaffected).
             await self._arm_supplementary_channels()
+            refusal_vins: list[str] | None = None
+            if primary_refusal is not None:
+                refusal_vins = await self._vins_kept_after_primary_refusal()
+                if not refusal_vins:
+                    # The channels were armed for the check; setup fails, so
+                    # nothing will close them on unload.
+                    _close = getattr(self._cariad_client, "close_supplementary", None)
+                    if _close is not None:
+                        try:
+                            await _close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    raise primary_refusal
+                self.primary_refusal_reason = self._auth_refusal_reason(
+                    primary_refusal
+                )
+                _LOGGER.warning(
+                    "VW Group Connect: the main sign-in for %s was refused "
+                    "(%s). volkswagen.de still lists the car, so the entry "
+                    "keeps running on it for %d vehicle(s); a new sign-in is "
+                    "requested.",
+                    brand,
+                    self.primary_refusal_reason,
+                    len(refusal_vins),
+                )
             # v2.15.0b7 — pre-warm the EU Data Act dictionary cache OFF the event
             # loop so the Scout report's describe() lookups (which run in-loop)
             # never trigger a blocking 288 KB file read. lru_cached → one warm-up.
@@ -2639,8 +2755,13 @@ class VagConnectCoordinator(DataUpdateCoordinator):
                 pass
             _enum_ok = False
             try:
-                vins = await self._cariad_client.get_vehicles()
-                _enum_ok = True
+                if refusal_vins is not None:
+                    # #1848: the refused main channel cannot list; the cars
+                    # come from the snapshot, and nothing is pruned.
+                    vins = refusal_vins
+                else:
+                    vins = await self._cariad_client.get_vehicles()
+                    _enum_ok = True
             except (AuthenticationError, TokenRefreshRetryError) as _first_err:
                 # v2.21.1 (#875) — persisted IDK/legacy tokens can no longer be
                 # refreshed (VW's device-attestation wall 403s the refresh). We
@@ -2976,26 +3097,8 @@ class VagConnectCoordinator(DataUpdateCoordinator):
                 self._start_drivepulse_hold()
             return found > 0
 
-        except TermsAndConditionsError as err:
-            raise ValueError("terms_and_conditions") from err
-        except MarketingConsentError as err:
-            raise ValueError("marketing_consent") from err
-        # v2.2.0 PR #7/20 (#183 follow-on) — Email-OTP subclass MUST be
-        # caught BEFORE the generic TwoFactorRequiredError parent (Python
-        # exception-handler order is first-match).
-        except EmailTwoFactorRequiredError as err:
-            raise ValueError("email_two_factor_required") from err
-        except TwoFactorRequiredError as err:
-            raise ValueError("two_factor_required") from err
         except RateLimitError as err:
             raise ValueError("too_many_requests") from err
-        # v2.15.4 (#527) — a non-credential EU Data Act portal stop
-        # (onboarding/region/soft-block, or a portal error with a real
-        # errorCode). Subclass of AuthenticationError, so it MUST be caught
-        # before the credential catch-all — otherwise valid-credential users
-        # get told to fix their password.
-        except PortalInteractionRequiredError as err:
-            raise ValueError("portal_interaction_required") from err
         except PortalSessionExpiredError as err:
             # b12 (#1340 @cyrano330) — login succeeded but the portal returned 401
             # on enumeration even after a re-login: the password is fine, so raise
@@ -3016,22 +3119,10 @@ class VagConnectCoordinator(DataUpdateCoordinator):
                 "The EU Data Act portal signed you in but then refused the "
                 "vehicle list (session not authorised) — see the repair notice."
             ) from err
-        except DeviceLoginExpiredError as err:
-            # #1813 — also a subclass of AuthenticationError, so it MUST sit
-            # above the catch-all for the same reason the two branches above do.
-            # Here the catch-all is not just unhelpful but impossible to act on:
-            # the entry has no password, so a credential form can never fix it.
-            # Its own reason routes to the QR sign-in that config_flow already
-            # offers for this entry shape.
-            raise ValueError("device_login_expired") from err
-        except EuropeAttestationError as err:
-            # #1712 — also a subclass of AuthenticationError, so it MUST sit
-            # above the catch-all: the sign-in worked and only the token
-            # exchange was refused, so "invalid credentials" (and a reauth
-            # prompt for a password that is already right) would be wrong.
-            raise ValueError("eu_signin_attestation") from err
         except AuthenticationError as err:
-            raise ValueError("invalid_credentials") from err
+            # Every other refusal of the sign-in; the subclass decides the
+            # reason, see _auth_refusal_reason (#1848 shares it).
+            raise ValueError(self._auth_refusal_reason(err)) from err
         except Exception as err:  # noqa: BLE001
             # v2.7.2 — never log the raw exception message at ERROR
             # level. aiohttp.InvalidURL and similar carry the full
@@ -3093,7 +3184,116 @@ class VagConnectCoordinator(DataUpdateCoordinator):
                 type(err).__name__,
                 _detail,
             )
+            self.setup_failure = err
             return False
+
+    def _may_continue_on_vwde(self, err: Exception, persisted: Any) -> bool:
+        """#1848 — may setup go on after the main sign-in refused ``err``?
+
+        Only for an entry whose main channel is the EU Data Act portal with
+        its stored session (``persisted.strategy == "data_act_portal"``),
+        that has volkswagen.de configured as a supplementary channel and a
+        stored vehicle snapshot, and only for a refusal that needs the user
+        anyway (today it ends in a reauth prompt).
+
+        - The stored portal session is required because it keeps the client
+          read-only; without stored tokens it would offer command entities
+          that fail and are orphaned once a reauth reloads the entry.
+        - The snapshot is required because the setup read of a car goes
+          through the main channel; without one no car could be set up, and
+          the check is made before volkswagen.de is armed for nothing.
+        - Not for an expired portal session, which is retried with its own
+          repair, and not for an expired device login, whose notice routes to
+          a QR sign-in the entry may not have.
+        - Errors that are not refusals (a 5xx, a timeout, a rate limit) never
+          get here: Home Assistant retries the setup for them and the main
+          channel comes back by itself, while a setup that went on would
+          leave it off until the next restart.
+        """
+        from .cariad.exceptions import (  # noqa: PLC0415
+            DeviceLoginExpiredError,
+            PortalSessionExpiredError,
+        )
+        from .const import CONF_SUPPLEMENTARY_AUTHPROXY  # noqa: PLC0415
+
+        if isinstance(err, (PortalSessionExpiredError, DeviceLoginExpiredError)):
+            return False
+        if getattr(persisted, "strategy", None) != "data_act_portal":
+            return False
+        if not any(not str(v).startswith("_") for v in self.vehicles):
+            return False
+        return bool(self.entry.data.get(CONF_SUPPLEMENTARY_AUTHPROXY))
+
+    async def _vins_kept_after_primary_refusal(self) -> list[str]:
+        """#1848 — the cars to set up on after a refused main sign-in.
+
+        The stored snapshot's cars, and only if the armed volkswagen.de
+        channel lists at least one of them: that shows the channel works for
+        this account. Empty otherwise, and the caller raises the refusal as
+        before. Cars come from the snapshot because the setup read of a car
+        goes through the main channel; a car without a snapshot would not be
+        set up anyway. The poll loop then reads them from volkswagen.de via
+        _revive_after_hard_failure. A car volkswagen.de does not list stays
+        on its stored values and turns unavailable like any car whose reads
+        fail.
+        """
+        web = getattr(self._cariad_client, "_supplementary_authproxy", None)
+        lister = getattr(web, "list_vehicle_vins", None)
+        known = [v for v in self.vehicles if not str(v).startswith("_")]
+        if lister is None or not known:
+            return []
+        try:
+            listed = {str(v).upper() for v in (await lister() or [])}
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug(
+                "#1848 volkswagen.de vehicle list failed: %s", type(err).__name__
+            )
+            return []
+        if not any(str(v).upper() in listed for v in known):
+            return []
+        return known
+
+    @staticmethod
+    def _auth_refusal_reason(err: Exception) -> str:
+        """The setup reason for a refused sign-in (an AuthenticationError).
+
+        One mapping for the setup error path and for #1848, which keeps an
+        entry up on volkswagen.de and still has to report the same reason.
+        PortalSessionExpiredError is handled before this and never reaches it.
+        The checks run in this order because several classes are subclasses
+        of others:
+
+        - Email-OTP before its TwoFactorRequiredError parent (v2.2.0, #183).
+        - #527: a non-credential EU Data Act portal stop (onboarding, region,
+          soft block, or a portal error with a real errorCode) must not tell
+          a user with a valid password to fix it.
+        - #1813: an expired device login has no password to retry with; its
+          own reason routes to the QR sign-in config_flow offers.
+        - #1712: the sign-in worked and only the token exchange was refused,
+          so "invalid credentials" would ask for a password that is right.
+        """
+        from .cariad.exceptions import (  # noqa: PLC0415
+            DeviceLoginExpiredError,
+            EmailTwoFactorRequiredError,
+            EuropeAttestationError,
+            MarketingConsentError,
+            PortalInteractionRequiredError,
+            TermsAndConditionsError,
+            TwoFactorRequiredError,
+        )
+
+        for cls, reason in (
+            (TermsAndConditionsError, "terms_and_conditions"),
+            (MarketingConsentError, "marketing_consent"),
+            (EmailTwoFactorRequiredError, "email_two_factor_required"),
+            (TwoFactorRequiredError, "two_factor_required"),
+            (PortalInteractionRequiredError, "portal_interaction_required"),
+            (DeviceLoginExpiredError, "device_login_expired"),
+            (EuropeAttestationError, "eu_signin_attestation"),
+        ):
+            if isinstance(err, cls):
+                return reason
+        return "invalid_credentials"
 
     def _entry_auth_dead(self, vins: list[str], results: list[Any]) -> bool:
         """True when EVERY car's read failed authentication on two consecutive
@@ -3197,6 +3397,14 @@ class VagConnectCoordinator(DataUpdateCoordinator):
             CONF_EU_DATA_ACT_AUTO_KICKOFF,
             CONF_SUPPLEMENTARY_EU_PORTAL,
         )
+
+        # #1848 — setup went on via volkswagen.de because the portal refused
+        # the main sign-in. The portal session then has no cookies, so a
+        # kickoff draws a 401: a second, misleading "session expired" repair
+        # next to the refusal notice, and a 24 h backoff stamped on creating a
+        # request after the new sign-in. The manual button still runs it.
+        if not force and getattr(self, "primary_refusal_reason", None):
+            return
 
         # v2.17.1 — default ON. The integration is useless in portal mode
         # without an active Custom Data Request, and the other community
@@ -5559,6 +5767,7 @@ class VagConnectCoordinator(DataUpdateCoordinator):
                 _release_held(enriched, [key])
             enriched[key] = val
             field_sources[key] = "skoda_official"
+            _clear_carried_marker(enriched, key)
             merged += 1
         if merged:
             _LOGGER.debug(
@@ -5576,6 +5785,17 @@ class VagConnectCoordinator(DataUpdateCoordinator):
         startup): its first read runs in the background poll loop instead.
         """
         self._push_official_mode()  # #1286 — official_only routing before read
+        # #1973: Škoda only. Load the garage document BEFORE the first read, so
+        # the client's capability gate (battery-health on a petrol car) already
+        # applies to it instead of paying a full 5xx retry ladder at every start.
+        # 24 h cache + failure stamp: the fetches in _bg_finish and _enrich hit
+        # it, so no request is added. A failed fetch leaves the list unknown and
+        # battery-health is still tried once (permissive by design).
+        if str(self.entry.data.get(CONF_BRAND, "")).lower() == "skoda":
+            await asyncio.gather(
+                *[self.refresh_capabilities(vin) for vin in vins],
+                return_exceptions=True,
+            )
         results = await asyncio.gather(
             *[self._cariad_client.get_status(vin) for vin in vins],
             return_exceptions=True,
@@ -5962,6 +6182,11 @@ class VagConnectCoordinator(DataUpdateCoordinator):
                             else:
                                 old = self._without_stale_held(vin, self.vehicles.get(vin, {}))
                                 old["_poll_failed"] = True
+                                # #2209 — the portal has recorded THIS poll's
+                                # outcome; show it, not the last good poll's.
+                                self._apply_portal_diagnostics(
+                                    old, _capture_age_s(old), self._stale_threshold_s()
+                                )
                                 self._redecide_stale(old)
                                 fresh[vin] = old
                                 self.vehicle_success[vin] = False
@@ -6903,9 +7128,19 @@ class VagConnectCoordinator(DataUpdateCoordinator):
 
         The same figure ``_enrich`` uses, lifted out so the verdict can be
         re-decided without re-running the enrichment.
-        """
-        from .repairs import STALE_DATA_MIN_AGE_S  # noqa: PLC0415
 
+        #2209 - the floor is the option ``stale_threshold_hours`` (default 72,
+        1 to 168); eight scan intervals still apply on top of it. The Repair
+        does not use this figure alone, see ``_enrich``.
+        """
+        raw = self.entry.options.get(CONF_STALE_THRESHOLD_HOURS)
+        if raw is None:
+            raw = self.entry.data.get(CONF_STALE_THRESHOLD_HOURS)
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raw = DEFAULT_STALE_THRESHOLD_HOURS
+        hours = min(
+            max(int(raw), MIN_STALE_THRESHOLD_HOURS), MAX_STALE_THRESHOLD_HOURS
+        )
         interval_s = max(
             int(
                 self.entry.options.get(CONF_SCAN_INTERVAL)
@@ -6914,7 +7149,7 @@ class VagConnectCoordinator(DataUpdateCoordinator):
             * 60,
             _CC_MIN_INTERVAL_S,
         )
-        return max(STALE_DATA_MIN_AGE_S, 8 * interval_s)
+        return max(hours * 3600, 8 * interval_s)
 
     def _redecide_stale(self, vehicle: dict[str, Any]) -> dict[str, Any]:
         """Re-decide ``data_stale`` on a snapshot that is being republished.
@@ -6944,6 +7179,88 @@ class VagConnectCoordinator(DataUpdateCoordinator):
         age = _capture_age_s(vehicle)
         vehicle["data_stale"] = None if age is None else age >= self._stale_threshold_s()
         return vehicle
+
+    def _apply_portal_diagnostics(
+        self,
+        data: dict[str, Any],
+        age_s: float | None,
+        threshold_s: float,
+    ) -> Any:
+        """Write the EU Data Act portal's feed diagnostics onto *data*.
+
+        Stage-0 — surface the portal feed's health + snapshot age as sensors, so
+        a user can tell "the portal snapshot is stale/empty" from "the
+        integration is broken". Only for a car actually read over the portal; a
+        BFF/MBB/brand-native read has no portal connector and leaves them unset
+        (the sensors stay unavailable → hidden). Returns the connector, or None.
+
+        #2209 — this used to sit inline in ``_enrich``, and ``_enrich`` only runs
+        on a poll that parsed vehicle data. A poll that brought no data
+        republishes the previous snapshot instead, so on a car whose portal list
+        held only ``_no_content_found`` placeholders "Portal feed health" kept
+        the verdict of the last good poll (usually "Live") and the no-data
+        counters stood still: the diagnostics meant to explain an empty feed
+        described the poll before it. The no-data paths call this too, after the
+        connector has recorded this poll's outcome. Not the restore from disk:
+        a fresh connector there knows nothing yet and would blank what was
+        restored.
+        """
+        client = getattr(self, "_cariad_client", None)
+        _portal = (
+            getattr(client, "_eu_portal", None)
+            or getattr(client, "_supplementary_eu_portal", None)
+        )
+        if _portal is None:
+            return None
+        _reason = getattr(_portal, "last_no_data_reason", "") or ""
+        data["portal_health"] = _portal_health(
+            data, _reason, age_s, threshold_s
+        )
+        # #1688 — this is named for the SNAPSHOT and was computed from
+        # the capture age, so a car whose stamp is frozen reported
+        # "6317 minutes since the last snapshot" while last_snapshot_at
+        # right beside it read minutes ago. That self-contradiction is
+        # what put the reporter onto the real bug. Measure the snapshot.
+        _snap_at = getattr(_portal, "last_snapshot_at", None)
+        _snap_age = _age_s(_snap_at)
+        data["minutes_since_last_snapshot"] = (
+            int(_snap_age // 60) if _snap_age is not None
+            else (int(age_s // 60) if age_s is not None else None)
+        )
+        # #465/#1273 observability — surface the portal connector's own
+        # timestamps/counters so a user can see WHEN the data request was
+        # created, WHEN a real snapshot last arrived, and WHEN / HOW OFTEN
+        # the portal returned nothing. Set only in portal mode; None stays
+        # None (the TIMESTAMP sensors then read unavailable).
+        data["data_request_created_at"] = getattr(
+            _portal, "data_request_started_at", None
+        )
+        data["last_snapshot_at"] = getattr(_portal, "last_snapshot_at", None)
+        # #465 — when the PORTAL created the file we last read; unlike
+        # last_snapshot_at (our poll) it only moves on a new delivery.
+        data["last_dataset_created_at"] = getattr(
+            _portal, "last_dataset_created_at", None
+        )
+        data["newer_empty_portal_files"] = getattr(
+            _portal, "last_newer_empty_files", None
+        )
+        data["last_no_data_at"] = getattr(_portal, "last_no_data_at", None)
+        data["no_data_count"] = getattr(_portal, "no_data_count", None)
+        # #465 (BooM80) — field-delivery honesty. VW can ship a field's
+        # name + capture time but no value (BooM80: 10 names, 3 valued);
+        # surface how many of the delivered names actually carried a value
+        # so a thin feed reads as "VW sent nothing", not "we dropped it".
+        data["fields_with_values"] = getattr(
+            _portal, "last_valued_count", None
+        )
+        data["fields_delivered_without_values"] = getattr(
+            _portal, "last_valueless_count", None
+        )
+        _valueless = getattr(_portal, "last_valueless_fields", None)
+        data["valueless_field_names"] = (
+            list(_valueless) if _valueless else None
+        )
+        return _portal
 
     def _active_vins(self, vins: list[str]) -> list[str]:
         """Drop VINs whose HA device *the user* disabled, so a deactivated
@@ -8775,12 +9092,11 @@ class VagConnectCoordinator(DataUpdateCoordinator):
                 clear_stale_data_issue,
                 raise_issue_stale_data,
             )
-            _interval_s = max(
-                int(self.entry.options.get(CONF_SCAN_INTERVAL)
-                    or self.entry.data.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)) * 60,
-                _CC_MIN_INTERVAL_S,
-            )
-            _threshold_s = max(STALE_DATA_MIN_AGE_S, 8 * _interval_s)
+            # #2209 - the verdict and the portal health state follow the option;
+            # the Repair keeps its own 72 h floor, so a low option never raises
+            # it earlier, while a high option holds it back with the verdict.
+            _threshold_s = self._stale_threshold_s()
+            _repair_threshold_s = max(STALE_DATA_MIN_AGE_S, _threshold_s)
             _age = _capture_age_s(data)
             # #5 (#1431 Lagaff86) — the EU-DA portal ships a fresh data block
             # next to a frozen one, so THIS poll's raw last_seen_at can be the
@@ -8825,7 +9141,7 @@ class VagConnectCoordinator(DataUpdateCoordinator):
                 None if _age is None
                 else (False if _moved else _age >= _threshold_s)
             )
-            if _age is not None and _age >= _threshold_s and not _moved:
+            if _age is not None and _age >= _repair_threshold_s and not _moved:
                 # #1896 — name the car the way the device page names it, from
                 # the same helper, so the two cannot drift apart. A warning that
                 # says only "***022149" is unactionable on a two-car account:
@@ -8840,60 +9156,10 @@ class VagConnectCoordinator(DataUpdateCoordinator):
                 clear_stale_data_issue(self.hass, self.entry.entry_id, _vin_sd)
 
             # Stage-0 — surface the EU-DA portal feed's health + snapshot age as
-            # sensors, so a user can tell "the portal snapshot is stale/empty"
-            # from "the integration is broken". Only for a car actually read over
-            # the portal; a BFF/MBB/brand-native read has no portal connector and
-            # leaves both unset (the sensors stay unavailable → hidden).
-            _portal = (
-                getattr(self._cariad_client, "_eu_portal", None)
-                or getattr(self._cariad_client, "_supplementary_eu_portal", None)
-            )
-            if _portal is not None:
-                _reason = getattr(_portal, "last_no_data_reason", "") or ""
-                data["portal_health"] = _portal_health(
-                    data, _reason, _age, _threshold_s
-                )
-                # #1688 — this is named for the SNAPSHOT and was computed from
-                # the capture age, so a car whose stamp is frozen reported
-                # "6317 minutes since the last snapshot" while last_snapshot_at
-                # right beside it read minutes ago. That self-contradiction is
-                # what put the reporter onto the real bug. Measure the snapshot.
-                _snap_at = getattr(_portal, "last_snapshot_at", None)
-                _snap_age = _age_s(_snap_at)
-                data["minutes_since_last_snapshot"] = (
-                    int(_snap_age // 60) if _snap_age is not None
-                    else (int(_age // 60) if _age is not None else None)
-                )
-                # #465/#1273 observability — surface the portal connector's own
-                # timestamps/counters so a user can see WHEN the data request was
-                # created, WHEN a real snapshot last arrived, and WHEN / HOW OFTEN
-                # the portal returned nothing. Set only in portal mode; None stays
-                # None (the TIMESTAMP sensors then read unavailable).
-                data["data_request_created_at"] = getattr(
-                    _portal, "data_request_started_at", None
-                )
-                data["last_snapshot_at"] = getattr(_portal, "last_snapshot_at", None)
-                # #465 — when the PORTAL created the file we last read; unlike
-                # last_snapshot_at (our poll) it only moves on a new delivery.
-                data["last_dataset_created_at"] = getattr(
-                    _portal, "last_dataset_created_at", None
-                )
-                data["last_no_data_at"] = getattr(_portal, "last_no_data_at", None)
-                data["no_data_count"] = getattr(_portal, "no_data_count", None)
-                # #465 (BooM80) — field-delivery honesty. VW can ship a field's
-                # name + capture time but no value (BooM80: 10 names, 3 valued);
-                # surface how many of the delivered names actually carried a value
-                # so a thin feed reads as "VW sent nothing", not "we dropped it".
-                data["fields_with_values"] = getattr(
-                    _portal, "last_valued_count", None
-                )
-                data["fields_delivered_without_values"] = getattr(
-                    _portal, "last_valueless_count", None
-                )
-                _valueless = getattr(_portal, "last_valueless_fields", None)
-                data["valueless_field_names"] = (
-                    list(_valueless) if _valueless else None
-                )
+            # sensors (see _apply_portal_diagnostics). #2209 — the same helper
+            # runs on a poll that brought no data, which republishes the previous
+            # snapshot without coming through here.
+            if self._apply_portal_diagnostics(data, _age, _threshold_s) is not None:
                 # Stage-1 — the one-time historical export lifecycle state, set
                 # only while an export is actually in flight (or just finished) so
                 # the sensor stays hidden for the majority who never use it.
@@ -9073,6 +9339,14 @@ class VagConnectCoordinator(DataUpdateCoordinator):
         placement is locale-specific — en/AU/UK/US write ``12 Main St``, DACH
         writes ``Hauptstraße 12`` — so house-before-road is used only outside the
         German-order countries, leaving existing DE/AT/CH users unchanged.
+
+        #2199 (@bzykcar, Poland): there Nominatim often returns a housing estate
+        or a residential area as the suburb or neighbourhood, so the suburb-first
+        rule hid the town and the address carried no town at all. For the
+        countries in ``_TOWN_FIRST_COUNTRIES`` the locality is the town (city,
+        town, village or municipality, the suburb only when none is given) and
+        the address is ``<postcode> <town>, <street> <house>``. Every other
+        country keeps the #1219 composition unchanged.
         """
         road = addr.get("road") or addr.get("pedestrian") or addr.get("path") or ""
         house = addr.get("house_number") or ""
@@ -9093,17 +9367,22 @@ class VagConnectCoordinator(DataUpdateCoordinator):
         )
         state = addr.get("state") or addr.get("province") or ""
         postcode = addr.get("postcode") or ""
-        locality = suburb or city
 
         country_code = str(addr.get("country_code") or "").lower()
-        road_house_order = country_code in {"de", "at", "ch", "li"}
+        town_first = country_code in _TOWN_FIRST_COUNTRIES
+        locality = (city or suburb) if town_first else (suburb or city)
+        road_house_order = country_code in _ROAD_HOUSE_COUNTRIES
         if house and road:
             street = f"{road} {house}" if road_house_order else f"{house} {road}"
         else:
             street = house or road
 
-        state_zip = " ".join(p for p in (state, postcode) if p)
-        address = ", ".join(p for p in (street, suburb, state_zip) if p)
+        if town_first:
+            town_line = " ".join(p for p in (postcode, locality) if p)
+            address = ", ".join(p for p in (town_line, street) if p)
+        else:
+            state_zip = " ".join(p for p in (state, postcode) if p)
+            address = ", ".join(p for p in (street, suburb, state_zip) if p)
         if not address:
             address = locality or (display[:60] if display else "")
 
@@ -9159,6 +9438,10 @@ class VagConnectCoordinator(DataUpdateCoordinator):
                 "drop_state": drop_state_to_cache(
                     getattr(self, "_drop_anchor_high_water", None),
                     getattr(self, "_drop_overdue_streak", 0),
+                ),
+                # #1973 — the 5xx retry memory (method + path per entry).
+                "retry_5xx": _retry_5xx_snapshot(
+                    getattr(self, "_cariad_client", None)
                 ),
                 # #1878 — fingerprint of the account this snapshot belongs to, so
                 # a reauth onto a DIFFERENT account (same entry id) discards it
@@ -9253,6 +9536,14 @@ class VagConnectCoordinator(DataUpdateCoordinator):
                         )
                         if revived is None:
                             self._drop_stale_held_in_place(vin)
+                            # #2209 — as in the poll loop: the portal's outcome
+                            # of this refresh, not the last good poll's.
+                            _kept = self.vehicles.get(vin)
+                            if isinstance(_kept, dict):
+                                self._apply_portal_diagnostics(
+                                    _kept, _capture_age_s(_kept),
+                                    self._stale_threshold_s(),
+                                )
                             continue
                         # revive already ran the supplementary merge over the
                         # empty primary → use it directly (mirror the poll
@@ -10902,6 +11193,7 @@ class VagConnectCoordinator(DataUpdateCoordinator):
             elif key in fresh and fresh[key] == value:
                 del holds[key]                     # backend caught up → confirmed
             else:
+                # No optimistic key is in CARRY_FORWARD_FIELDS, so none carries a marker.
                 fresh[key] = value                 # still pending → hold optimistic
         if not holds:
             hold_root.pop(vin, None)
@@ -11316,10 +11608,11 @@ class VagConnectCoordinator(DataUpdateCoordinator):
     #: is treated as "may have executed" and must not be retried on a second
     #: channel — see the b7 note in ``_cariad_cmd`` about a non-idempotent
     #: command reaching the car twice. In particular NOT 5xx and NOT the
-    #: transient ``APIError(0)``: ``base._request`` already retried those up to
-    #: three times, so the POST may have been delivered and only the response
-    #: lost, and 429/430 mean an account-wide lockout where a second channel is
-    #: the last thing that should be touched.
+    #: transient ``APIError(0)``: neither shows whether the POST was delivered
+    #: and only the response lost (which is also why ``base._request`` no longer
+    #: sends a command again after one, #2241), and a 429 or 430 is the backend
+    #: limiting this account, where a
+    #: second channel is the last thing that should be touched.
     _SKODA_FALLBACK_STATUSES: frozenset[int] = frozenset({401, 403, 404})
 
     def _skoda_official_command_fallback(

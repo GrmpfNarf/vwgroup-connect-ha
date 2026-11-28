@@ -13,6 +13,7 @@ This module is the pure reconcile/serialise logic; the coordinator owns the
 from __future__ import annotations
 
 import hashlib
+import math
 from datetime import datetime, timezone
 from typing import Any
 
@@ -118,6 +119,71 @@ def drop_state_from_cache(
                 parsed = parsed.replace(tzinfo=timezone.utc)
             anchor = min(parsed, now)
     return anchor, streak
+
+
+# #1973 — the 5xx retry memory. An entry not seen for this long is forgotten, on
+# save and on restore, so a retired endpoint (or a car sold from the account)
+# does not keep a mark for ever.
+RETRY_5XX_MAX_AGE_S = 24 * 3600.0
+_RETRY_5XX_MAX_ENTRIES = 64
+_RETRY_5XX_MAX_KEY_LEN = 512
+_RETRY_5XX_MAX_COUNT = 1000
+
+
+def retry_memory_to_cache(
+    counts: dict[str, int], stamps: dict[str, float], now: float, max_age_s: float,
+) -> dict[str, dict[str, Any]]:
+    """Serialise the 5xx retry memory for the per-entry cache (#1973).
+
+    One ``{"spent": n, "at": epoch_seconds}`` per key. An entry without a
+    stamp, or older than ``max_age_s``, is not written. The keys are method +
+    path and so contain the VIN; the store is local to the config entry.
+    """
+    out: dict[str, dict[str, Any]] = {}
+    for key, spent in counts.items():
+        at = stamps.get(key)
+        if at is None or now - at > max_age_s or spent < 1:
+            continue
+        out[key] = {"spent": int(spent), "at": float(at)}
+    return out
+
+
+def retry_memory_from_cache(
+    raw: Any, now: float, max_age_s: float,
+) -> dict[str, tuple[int, float]]:
+    """Restore the 5xx retry memory, defensively (#1973).
+
+    Returns ``{key: (spent, stamp)}``. Never raises; an entry that is
+    malformed, or older than ``max_age_s``, is skipped on its own without
+    costing the good ones. A stamp in the future (wrong clock, edited store) is
+    clamped to ``now`` so it ages out instead of living for ever. The number of
+    entries and the count are capped so an edited store cannot grow the memory.
+    """
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, tuple[int, float]] = {}
+    for key, entry in raw.items():
+        if len(out) >= _RETRY_5XX_MAX_ENTRIES:
+            break
+        if (
+            not isinstance(key, str) or not key
+            or len(key) > _RETRY_5XX_MAX_KEY_LEN
+            or not isinstance(entry, dict)
+        ):
+            continue
+        spent = entry.get("spent")
+        at = entry.get("at")
+        if isinstance(spent, bool) or not isinstance(spent, int) or spent < 1:
+            continue
+        if isinstance(at, bool) or not isinstance(at, (int, float)):
+            continue
+        if not math.isfinite(at):
+            continue
+        stamp = min(float(at), now)
+        if now - stamp > max_age_s:
+            continue
+        out[key] = (min(spent, _RETRY_5XX_MAX_COUNT), stamp)
+    return out
 
 
 # Cumulative / slow telemetry: when a fresh poll omits the field (None) but we
@@ -274,6 +340,54 @@ def position_age_seconds(previous: dict[str, Any]) -> float | None:
             return (datetime.now(tz=timezone.utc) - stamp).total_seconds()
     return None
 
+
+# #1917 — carried values that do not change on their own, so a long carry says
+# nothing about them: the tank size, the WLTP rating, the equipment count, and
+# the bookkeeping fields. Every other field in CARRY_FORWARD_FIELDS can be
+# reported as carried too long. Listed by exclusion on purpose: a field added
+# to CARRY_FORWARD_FIELDS later is reported unless someone decides otherwise.
+CARRIED_NEVER_TOO_LONG: frozenset[str] = frozenset({
+    "fuel_tank_capacity_liters", "range_wltp_km", "equipment_count",
+    "last_seen_at", "companion_app_synced_at", "companion_request_state",
+})
+
+
+def carried_too_long(
+    vehicle: dict[str, Any], threshold_s: float, now: datetime | None = None,
+) -> list[str]:
+    """Fields kept from an earlier poll for at least ``threshold_s`` (#1917).
+
+    Sorted data keys from ``field_carried_since`` (set by ``reconcile``),
+    without CARRIED_NEVER_TOO_LONG. Nothing changes a value; this only says
+    which kept values are old. The age is counted from ``carried_since``, the
+    poll in which the value stopped arriving, or from the value's own capture
+    time when that is older: the value was at least that old when it stopped
+    arriving. A capture time borrowed from a neighbouring entry of a portal
+    export (#2096) is not the value's own and is not used, and a capture time
+    in the future can never be the older one, so it cannot hide an old value.
+    """
+    marks = vehicle.get("field_carried_since")
+    if not isinstance(marks, dict) or not marks:
+        return []
+    now = now or datetime.now(tz=timezone.utc)
+    stamps = vehicle.get("field_captured_ts")
+    stamps = stamps if isinstance(stamps, dict) else {}
+    borrowed = vehicle.get("field_captured_inherited")
+    borrowed = borrowed if isinstance(borrowed, dict) else {}
+    out: list[str] = []
+    for key, since in marks.items():
+        if key in CARRIED_NEVER_TOO_LONG:
+            continue
+        anchor = _as_aware_dt(since)
+        if anchor is None:
+            continue
+        own = None if borrowed.get(key) is True else _as_aware_dt(stamps.get(key))
+        if own is not None and own < anchor:
+            anchor = own
+        if (now - anchor).total_seconds() >= threshold_s:
+            out.append(key)
+    return sorted(out)
+
 # Fields that physically only ever increase. A fresh value below the recorded
 # one is a bad reading (the portal occasionally serves a stale / zero odometer)
 # — keep the recorded value so the "km" sensor never jumps backwards.
@@ -366,6 +480,59 @@ _SOC_HOLD_RELEASE_MARGIN = 5.0
 _SOC_HOLD_MAX_AGE_S = 24 * 3600
 
 
+def _odometer_jump_note(
+    new: Any, old: Any, fresh: dict[str, Any], previous: dict[str, Any],
+) -> str | None:
+    """The #2054 note when *new* jumps further above the recorded *old* odometer
+    than the car can have driven since, or ``None`` when the reading stands.
+
+    One place for the rule, so the guard in ``reconcile`` and the #2134 hold
+    release judge a reading the same way.
+    """
+    if not (
+        isinstance(new, (int, float)) and not isinstance(new, bool)
+        and isinstance(old, (int, float)) and not isinstance(old, bool)
+        and new > old
+    ):
+        return None
+    jump = new - old
+    t_old = _as_aware_dt(previous.get("last_seen_at"))
+    t_new = _as_aware_dt(fresh.get("last_seen_at"))
+    if t_old is not None and t_new is not None and t_new > t_old:
+        elapsed_days = (t_new - t_old).total_seconds() / 86400.0
+        ceiling = _ODOMETER_BURST_KM + _ODOMETER_RATE_KM_PER_DAY * elapsed_days
+        if jump > ceiling:
+            return (
+                f"odometer_km jumped {old}->{new} (+{jump:.0f} km in "
+                f"{elapsed_days:.3f} d, ceiling {ceiling:.0f}); kept {old} (#2054)"
+            )
+        return None
+    if jump > _ODOMETER_ABS_JUMP_KM:
+        return (
+            f"odometer_km jumped {old}->{new} (+{jump:.0f} km, no usable "
+            f"capture-time delta; absolute ceiling {_ODOMETER_ABS_JUMP_KM:.0f}); "
+            f"kept {old} (#2054)"
+        )
+    return None
+
+
+def _odometer_reading_rejected(
+    fresh: dict[str, Any], previous: dict[str, Any],
+) -> bool:
+    """Whether ``reconcile`` will keep the recorded odometer instead of this
+    poll's: a #2054 jump, or a reading below the recorded one (monotonic guard).
+    """
+    new = fresh.get("odometer_km")
+    old = previous.get("odometer_km")
+    if _odometer_jump_note(new, old, fresh, previous) is not None:
+        return True
+    return (
+        isinstance(new, (int, float)) and not isinstance(new, bool)
+        and isinstance(old, (int, float)) and not isinstance(old, bool)
+        and new < old
+    )
+
+
 def _soc_hold_released(
     fresh: dict[str, Any],
     previous: dict[str, Any],
@@ -376,7 +543,10 @@ def _soc_hold_released(
 
     Returns a short human-readable reason, or ``None`` to keep holding.
     An energy ratio nearer the held value vetoes every release (the frozen-leaf
-    case the hold exists for). Unparseable stamps are no evidence.
+    case the hold exists for). Unparseable stamps are no evidence, and neither
+    is the capture time of an odometer reading that ``reconcile`` rejects
+    further down (a #2054 jump or a backwards reading): the release runs before
+    those guards, so it asks the same rule here.
     """
     ratio = _energy_ratio(fresh)
     if ratio is not None:
@@ -395,7 +565,10 @@ def _soc_hold_released(
         return None
     held_ts = _as_aware_dt(prev_ts.get("battery_soc"))
     leaf_ts = _as_aware_dt(fresh_ts.get("battery_soc"))
-    odo_ts = _as_aware_dt(fresh_ts.get("odometer_km"))
+    odo_ts = (
+        None if _odometer_reading_rejected(fresh, previous)
+        else _as_aware_dt(fresh_ts.get("odometer_km"))
+    )
     if held_ts is None or leaf_ts is None or odo_ts is None:
         return None
     age = (leaf_ts - held_ts).total_seconds()
@@ -407,27 +580,87 @@ def _soc_hold_released(
     return None
 
 
-def _restore_soc_provenance(
-    merged: dict[str, Any], previous: dict[str, Any]
+_SOC_PROVENANCE_MAPS: tuple[str, ...] = (
+    "field_captured_ts", "field_source_leaf", "field_captured_inherited",
+)
+
+
+def _restore_provenance(
+    merged: dict[str, Any],
+    previous: dict[str, Any],
+    field: str,
+    maps: tuple[str, ...] = _SOC_PROVENANCE_MAPS,
 ) -> None:
-    """Give a held / carried ``battery_soc`` its own capture time and leaf (#2134).
+    """Give a recorded value kept in place of a fresh one its own entries in
+    *maps*: by default its capture time, leaf and borrowed-time mark (#2134 for
+    ``battery_soc``).
 
     ``merged`` starts as a shallow copy of ``fresh``, so its nested maps are
     copied before writing. A recorded value without a stamp must not wear the
-    fresh leaf's stamp, so that one is dropped.
+    fresh reading's stamp, so that one is dropped.
     """
-    for key in ("field_captured_ts", "field_source_leaf"):
+    for key in maps:
         mine = merged.get(key)
         if not isinstance(mine, dict):
             mine = {}
         mine = dict(mine)
         theirs = previous.get(key)
-        if isinstance(theirs, dict) and "battery_soc" in theirs:
-            mine["battery_soc"] = theirs["battery_soc"]
+        if isinstance(theirs, dict) and field in theirs:
+            mine[field] = theirs[field]
         else:
-            mine.pop("battery_soc", None)
+            mine.pop(field, None)
         if mine or key in merged:
             merged[key] = mine
+
+
+def _restore_soc_provenance(
+    merged: dict[str, Any], previous: dict[str, Any]
+) -> None:
+    """Give a held / carried ``battery_soc`` its own capture time and leaf (#2134)."""
+    _restore_provenance(merged, previous, "battery_soc")
+
+
+def _keep_recorded_provenance(
+    merged: dict[str, Any], previous: dict[str, Any], field: str
+) -> None:
+    """A recorded value kept in place of a rejected reading (the #2054 odometer
+    jump guard, the monotonic guard) gets back everything that describes it.
+
+    Its capture time, leaf, borrowed-time mark and ambiguity note come from the
+    recorded snapshot; whatever the rejected reading brought is dropped, and an
+    entry the recorded value never had stays empty. Its owner comes back too,
+    but only when the recorded snapshot names one and that channel answered in
+    this poll (it is in ``source_channel``): the connectivity status counts the
+    owners as this poll's contributors (coordinator ``_compute_channel_status``),
+    so a channel that delivered nothing must not own a field. Otherwise, and
+    for a cache without owners, the fresh owner stays rather than leaving a
+    value with none. A value the one-time export filled in (#1780) keeps that
+    mark, which the import branch dropped on the assumption that the fresh
+    reading would win. Found reviewing #2249, where a kept odometer showed the
+    capture time of the reading it rejected.
+    """
+    _restore_provenance(
+        merged, previous, field, _SOC_PROVENANCE_MAPS + ("ambiguous_fields",)
+    )
+    owners = previous.get("field_sources")
+    channel = merged.get("source_channel")
+    answered = set(channel.split("+")) if isinstance(channel, str) else set()
+    if (
+        isinstance(owners, dict)
+        and field in owners
+        and owners[field] in answered
+    ):
+        mine = merged.get("field_sources")
+        mine = dict(mine) if isinstance(mine, dict) else {}
+        mine[field] = owners[field]
+        merged["field_sources"] = mine
+    marked = previous.get("field_imported_from_export")
+    if isinstance(marked, list) and field in marked:
+        kept = merged.get("field_imported_from_export")
+        kept = list(kept) if isinstance(kept, list) else []
+        if field not in kept:
+            kept.append(field)
+        merged["field_imported_from_export"] = kept
 
 
 def _energy_reading_moved(fresh: dict[str, Any], previous: dict[str, Any]) -> bool:
@@ -673,6 +906,8 @@ def _carry_electric_range_leaf(
 # reader would date or attribute a field that no longer has a value.
 _PROVENANCE_MAPS: tuple[str, ...] = (
     "field_sources", "field_captured_ts", "field_source_leaf", "ambiguous_fields",
+    "field_carried_since",
+    "field_captured_inherited",
 )
 
 
@@ -895,8 +1130,10 @@ def reconcile(
         still_imported: list[str] = []
         carried_src = dict(merged.get("field_sources") or {})
         carried_ts = dict(merged.get("field_captured_ts") or {})
+        carried_inh = dict(merged.get("field_captured_inherited") or {})
         changed_src = False
         changed_ts = False
+        changed_inh = False
         for key in imported:
             if fresh.get(key) is not None:
                 continue  # feed delivered it live this poll — mark dropped
@@ -913,11 +1150,18 @@ def reconcile(
                     and key not in carried_ts):
                 carried_ts[key] = prev_ts[key]
                 changed_ts = True
+                prev_inh = previous.get("field_captured_inherited")
+                if (isinstance(prev_inh, dict) and prev_inh.get(key) is True
+                        and key not in carried_inh):
+                    carried_inh[key] = True
+                    changed_inh = True
             still_imported.append(key)
         if changed_src:
             merged["field_sources"] = carried_src
         if changed_ts:
             merged["field_captured_ts"] = carried_ts
+        if changed_inh:
+            merged["field_captured_inherited"] = carried_inh
         if still_imported:
             merged["field_imported_from_export"] = still_imported
         else:
@@ -1054,7 +1298,14 @@ def reconcile(
         for field in (*POSITION_FIELDS, "position_captured_at"):
             if merged.get(field) is None and previous.get(field) is not None:
                 merged[field] = previous[field]
-        if age is not None and age > POSITION_MAX_AGE_S:
+        # #923 — only a position that exists can be stale; a car that never
+        # recorded one has nothing to flag.
+        if (
+            age is not None
+            and age > POSITION_MAX_AGE_S
+            and merged.get("latitude") is not None
+            and merged.get("longitude") is not None
+        ):
             merged["position_is_stale"] = True
             notes.append(
                 f"recorded position is {age / 3600:.0f}h old "
@@ -1222,34 +1473,16 @@ def reconcile(
     # below can freeze it forever. INGEST-only: this prevents a new car from
     # latching; it does not heal a cache already stuck high (those users reload
     # the integration once). Thresholds + rationale at _ODOMETER_BURST_KM.
-    _odo_new = merged.get("odometer_km")
     _odo_old = previous.get("odometer_km")
-    if (
-        isinstance(_odo_new, (int, float))
-        and not isinstance(_odo_new, bool)
-        and isinstance(_odo_old, (int, float))
-        and not isinstance(_odo_old, bool)
-        and _odo_new > _odo_old
-    ):
-        _jump = _odo_new - _odo_old
-        _t_old = _as_aware_dt(previous.get("last_seen_at"))
-        _t_new = _as_aware_dt(fresh.get("last_seen_at"))
-        if _t_old is not None and _t_new is not None and _t_new > _t_old:
-            _elapsed_days = (_t_new - _t_old).total_seconds() / 86400.0
-            _ceiling = _ODOMETER_BURST_KM + _ODOMETER_RATE_KM_PER_DAY * _elapsed_days
-            if _jump > _ceiling:
-                notes.append(
-                    f"odometer_km jumped {_odo_old}->{_odo_new} (+{_jump:.0f} km in "
-                    f"{_elapsed_days:.3f} d, ceiling {_ceiling:.0f}); kept {_odo_old} (#2054)"
-                )
-                merged["odometer_km"] = _odo_old
-        elif _jump > _ODOMETER_ABS_JUMP_KM:
-            notes.append(
-                f"odometer_km jumped {_odo_old}->{_odo_new} (+{_jump:.0f} km, no usable "
-                f"capture-time delta; absolute ceiling {_ODOMETER_ABS_JUMP_KM:.0f}); "
-                f"kept {_odo_old} (#2054)"
-            )
-            merged["odometer_km"] = _odo_old
+    _jump_note = _odometer_jump_note(
+        merged.get("odometer_km"), _odo_old, fresh, previous
+    )
+    if _jump_note is not None:
+        notes.append(_jump_note)
+        merged["odometer_km"] = _odo_old
+        # The kept value keeps its own provenance, not that of the
+        # reading just rejected (see _keep_recorded_provenance).
+        _keep_recorded_provenance(merged, previous, "odometer_km")
 
     for field in MONOTONIC_INCREASING_FIELDS:
         new = merged.get(field)
@@ -1263,6 +1496,7 @@ def reconcile(
         ):
             notes.append(f"{field} went backwards {old}->{new}; kept {old}")
             merged[field] = old
+            _keep_recorded_provenance(merged, previous, field)
 
     # #465 (shaarkys) — last_seen_at is the car's OWN data-capture time; it only
     # moves forward. On the EU Data Act portal that timestamp arrives contested (a
@@ -1364,4 +1598,137 @@ def reconcile(
                 f"{_flag} was reported False while the carried-forward "
                 "evidence still supports it; re-derived as True (#1403)"
             )
+    # #2072 first: a headline derived here is a new value, so the #1917
+    # marker below must not call it carried. Comparing with the stored value
+    # is not enough: a carried 720 replaced by this poll's 720 is equal and
+    # still fresh, so the derived fields are skipped by name.
+    _derived = _derive_combustion_headline(merged, previous, fresh, notes)
+    # #1917 — a carried value says so. Built from the FINAL result, because
+    # later rules above can replace a carried value (the energy-derived
+    # battery_soc) or take it out: a field counts as carried only if this poll
+    # did not deliver it and the value it ends with is the recorded one.
+    # ``field_carried_since`` maps it to the time of the poll in which it
+    # started being carried; that time stays put while the value stays carried
+    # and the field is gone as soon as a fresh value arrives. Marker only: no
+    # value changes, nothing is dropped, no age limit.
+    prev_carried = previous.get("field_carried_since")
+    if not isinstance(prev_carried, dict):
+        prev_carried = {}
+    # A value from the portal export (#1780) is kept by the import branch above
+    # and keeps its own provenance ("point"); it is not "carried" in this sense.
+    imported_keys = merged.get("field_imported_from_export")
+    if not isinstance(imported_keys, list):
+        imported_keys = []
+    carried_since: dict[str, str] = {}
+    carried_now: str | None = None
+    for field in CARRY_FORWARD_FIELDS:
+        if (
+            field not in imported_keys
+            and field not in _derived
+            and fresh.get(field) is None
+            and previous.get(field) is not None
+            and merged.get(field) is not None
+            and merged[field] == previous[field]
+        ):
+            since = prev_carried.get(field)
+            if not (isinstance(since, str) and since):
+                if carried_now is None:
+                    carried_now = datetime.now(tz=timezone.utc).isoformat()
+                since = carried_now
+            carried_since[field] = since
+    if carried_since:
+        merged["field_carried_since"] = carried_since
+    else:
+        merged.pop("field_carried_since", None)
     return merged, notes
+
+
+def _derive_combustion_headline(
+    merged: dict[str, Any],
+    previous: dict[str, Any],
+    fresh: dict[str, Any],
+    notes: list[str],
+) -> frozenset[str]:
+    """#2072 — replace a wrong headline range on a combustion car, in place.
+
+    Returns the names of the fields it replaced (empty when nothing changed),
+    so the #1917 carried marker can leave them out.
+
+    Runs last, because only here are the carried values and the drivetrain
+    evidence of earlier polls known; a single poll cannot tell a combustion car
+    from a plug-in hybrid whose poll lacked the battery fields. Two cases, both
+    taking the first of ``total_range_km`` and ``combustion_range_km`` above 0
+    that THIS poll delivered (never a carried value), with the provenance of the
+    field it was copied from:
+
+    1. a final headline of 0 next to a tank this poll reports above 0 — a false
+       low-fuel alarm (#2228);
+    2. a headline this poll did not deliver, so the stored one is being
+       carried, while this poll did deliver a range — on 5.6.1 a Tayron kept the
+       portal's last 760 km for days while volkswagen.de, which has no headline
+       for a combustion car, sent the 720 km the app showed.
+
+    Left alone: a headline this poll delivered (other than a 0 in case 1), a
+    headline that was never delivered, a real 0 with an empty or unknown tank,
+    and every car with high-voltage battery evidence in this merge or in the
+    stored snapshot. Never writes 0. "Delivered by this poll" means present in
+    this poll's data, not recently captured: the candidate keeps its own capture
+    time, so an old reading stays recognisable. A value from the one-time export
+    (#1780) is replaced like a carried one and loses its import mark.
+    """
+    head = merged.get("range_km")
+    if head == 0:
+        fuel = fresh.get("fuel_level")
+        if not isinstance(fuel, (int, float)) or isinstance(fuel, bool) or fuel <= 0:
+            return frozenset()
+        why = f"range_km was 0 with fuel_level {fuel}"
+    elif head is not None and fresh.get("range_km") is None:
+        _imp = merged.get("field_imported_from_export")
+        if isinstance(_imp, list) and "range_km" in _imp:
+            why = f"range_km {head} came from the one-time export (#1780)"
+        else:
+            why = f"range_km {head} was carried from an earlier poll"
+    else:
+        return frozenset()
+    for flag in ("has_battery", "is_hybrid", "is_electric"):
+        if merged.get(flag) or previous.get(flag):
+            return frozenset()
+    for cand in ("total_range_km", "combustion_range_km"):
+        val = fresh.get(cand)
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or val <= 0:
+            continue
+        merged["range_km"] = val
+        _amb = merged.get("ambiguous_fields")
+        if isinstance(_amb, dict) and "range_km" in _amb:
+            merged["ambiguous_fields"] = {
+                k: v for k, v in _amb.items() if k != "range_km"
+            }
+        notes.append(f"{why}; took {cand} {val} from this poll (#2072)")
+        # #1780 — a reading from this poll replaces an imported value for good,
+        # the same rule the import branch applies when the feed delivers it.
+        _imp = merged.get("field_imported_from_export")
+        if isinstance(_imp, list) and "range_km" in _imp:
+            _rest = [k for k in _imp if k != "range_km"]
+            if _rest:
+                merged["field_imported_from_export"] = _rest
+            else:
+                merged.pop("field_imported_from_export", None)
+        for key in (
+            "field_sources", "field_captured_ts", "field_source_leaf",
+            "field_captured_inherited",
+        ):
+            raw = merged.get(key)
+            mapping = dict(raw) if isinstance(raw, dict) else {}
+            mapping.pop("range_km", None)
+            if cand in mapping:
+                mapping["range_km"] = mapping[cand]
+            if mapping or isinstance(raw, dict):
+                merged[key] = mapping
+        owner = (merged.get("field_sources") or {}).get("range_km")
+        channel = merged.get("source_channel")
+        if isinstance(owner, str) and owner:
+            parts = channel.split("+") if isinstance(channel, str) and channel else []
+            if owner not in parts:
+                merged["source_channel"] = "+".join(sorted([*parts, owner]))
+        return frozenset({"range_km"})
+    return frozenset()

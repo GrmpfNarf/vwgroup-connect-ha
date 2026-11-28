@@ -145,6 +145,17 @@ _PROBE_CB_THRESHOLD  = 3
 _RETRY_AFTER_MIN_S = 30
 _LOCKOUT_429_S = 1800   # 30 min once 429 retries are exhausted
 _LOCKOUT_430_S = 7200   # 2 h on a hard 430 (explicit lockout signal)
+#: #2241 — methods that change something at the backend. A request with one of
+#: these is sent once: not again after a 429 without ``Retry-After``, a server
+#: error (5xx) or a broken connection. On this shared path such a call is a
+#: remote command (lock, flash, climate, charging, a setting) or another write,
+#: one press has to reach the backend once, and after a 5xx or a broken
+#: connection nobody can tell whether the first one already reached the car.
+#: A call can override this with ``send_once`` (see ``_request``). Keyed on the
+#: method, not on a marker at each command, so a command added later cannot
+#: keep the repeats by being missed; a read that is missed loses its repeats,
+#: which is the cheaper mistake.
+_WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 # #1973 — a URL that spent its ENTIRE 5xx retry budget without once succeeding
 # does not get that budget again on the next poll. Measured by @indigomejor on a
 # Škoda Octavia: two endpoints answer 500 on all four attempts of every poll
@@ -354,6 +365,9 @@ class CariadBaseClient:
         # this without bound; the VIN in the path keeps it per-vehicle, and the
         # key is never logged. Any non-5xx answer clears the entry.
         self._5xx_spent: dict[str, int] = {}
+        # #1973 — wall-clock time each entry above was last confirmed, so the
+        # memory can be saved with the vehicle cache and aged out (24 h).
+        self._5xx_spent_at: dict[str, float] = {}
         # v2.15.12 (#584) — SEPARATE storm budget for refreshes triggered by a
         # remote COMMAND (MBB lock/unlock/climate/charge). A failing command
         # (e.g. the MBB token exchange 500 or a data-plane 401) used to spend
@@ -695,8 +709,6 @@ class CariadBaseClient:
                     self._brand.name,
                 )
                 if idx == len(strategies) - 1:
-                    if attestation_err is not None:
-                        raise attestation_err from err
                     # #1855 — but NOT for our own error classes. The redaction
                     # above exists because a foreign exception's __str__ can
                     # carry a callback URL or a token; it was never a reason to
@@ -711,8 +723,16 @@ class CariadBaseClient:
                     # UpstreamUnavailableError as a self-healing poll error, and
                     # the config flow already has distinct translated messages
                     # for both — all of that was simply unreachable from here.
+                    #
+                    # #1848: checked BEFORE the #1712 attestation hand-on. A 5xx
+                    # or timeout of the portal, or a rate limit, is not the
+                    # generic failure #1712 covers; behind the attestation
+                    # answer it turned a portal outage on VW and Audi EU into a
+                    # sign-in refusal that is never retried.
                     if isinstance(err, _SELF_DESCRIBING_ERRORS):
                         raise
+                    if attestation_err is not None:
+                        raise attestation_err from err
                     raise AuthenticationError(
                         f"Auth failed with {type(err).__name__} "
                         f"(no usable strategy left)"
@@ -1712,8 +1732,22 @@ class CariadBaseClient:
         reporter can paste after a 430 has to say which call tripped it — the
         next question, which endpoint is being rate-limited, otherwise has
         nowhere to start. Masked, because that path can carry the VIN.
+
+        A shorter hold never cuts a longer one short (#2241): a request that
+        was already in flight when a 430 set a long pause can still come back
+        with a 429 and its short hold. The later deadline stands.
         """
-        self._rate_limit_locked_until = time.monotonic() + seconds
+        until = time.monotonic() + seconds
+        held = self._rate_limit_locked_until
+        if held is not None and held >= until:
+            _LOGGER.warning(
+                "Account rate-limit (HTTP %d) on %s from %s while a longer pause"
+                " is active — keeping it, %s left",
+                status, self._brand.name, endpoint,
+                _format_duration(int(held - time.monotonic())),
+            )
+            return
+        self._rate_limit_locked_until = until
         _LOGGER.warning(
             "Account rate-limit lockout (HTTP %d) on %s from %s — pausing all"
             " requests for %s",
@@ -1721,27 +1755,41 @@ class CariadBaseClient:
         )
 
     async def _request(
-        self, method: str, url: str, retry: bool = True, _attempt: int = 0, **kwargs: Any
+        self, method: str, url: str, retry: bool = True, _attempt: int = 0,
+        *, send_once: bool | None = None, **kwargs: Any,
     ) -> Any:
         """Execute an authenticated request with retry for transient errors.
+
+        ``send_once`` decides whether a failed call is sent again (#2241).
+        ``None`` (the default) decides by method: a read is repeated, a
+        ``_WRITE_METHODS`` call, i.e. a command, is sent once. ``True`` sends a
+        read once as well (an optional read that is asked rarely, the Škoda
+        warning lights); ``False`` repeats a write-method call that only reads
+        (the Škoda charging statistics POST). A call that is sent once raises a
+        429 without ``Retry-After``, a 5xx or a transient network error at once,
+        and the 429 starts no account lockout. The 401 refresh and its one
+        retry apply to every call: a 401 means the request was not processed.
 
         Retry behaviour (v1.8.7 hardening):
 
         - HTTP 401 → token refresh + 1 retry. Refresh itself is throttled
           to ``_REFRESH_MAX_PER_HOUR`` per rolling hour (storm protection).
         - HTTP 429 with ``Retry-After`` → NO retry; the client holds for the
-          stated time (clamped to ``_RETRY_AFTER_MIN_S``..``_LOCKOUT_430_S``).
+          stated time (clamped to ``_RETRY_AFTER_MIN_S``..``_LOCKOUT_429_S``).
           Spending retries against an explicit instruction is how a 429
           becomes a 430 (#1850).
         - HTTP 429 without it → exponential backoff up to 3 attempts
-          (5s/10s/20s), then the account lockout.
+          (5s/10s/20s), then the account lockout. A call that is sent once
+          (see ``send_once``) raises it at once instead, with no account
+          lockout (#2241).
         - HTTP 500/502/503/504 → exponential backoff up to 3 attempts
           (3s/6s/12s). 504 added in v1.8.7 — Gateway Timeouts from the
           CARIAD BFF are routine on weekends and were previously surfaced
-          as fatal API errors.
+          as fatal API errors. A call that is sent once raises it at once.
         - Transient network errors (DNS / connection refused / mid-stream
           disconnects / asyncio timeouts) → same backoff as server errors.
-          Verified pattern from we_connect_id #166 and myskoda #731.
+          Verified pattern from we_connect_id #166 and myskoda #731. A call
+          that is sent once raises ``APIError(0)`` at once.
         - HTTP 430 / repeated 429 → account-scoped lockout (B4): stop sending
           on this client for a cool-down window so a rate-limited account does
           not get hammered into a multi-hour lock.
@@ -1752,6 +1800,9 @@ class CariadBaseClient:
                 429, url,
                 f"rate-limit lockout active — {locked}s remaining (account cooldown)",
             )
+        _send_once = (
+            method.upper() in _WRITE_METHODS if send_once is None else send_once
+        )
         # VW EU Two-Way (#1217) — re-mint the ~1 h device-grant Bearer BEFORE it
         # expires so no request rides an expired token. The reactive 401-retry
         # below cannot be relied on alone: an expired bearer can come back 403
@@ -1814,7 +1865,7 @@ class CariadBaseClient:
                 if resp.status == 401 and retry:
                     await self._refresh_tokens(stale_access_token=token_used)
                     return await self._request(
-                        method, url, retry=False,
+                        method, url, retry=False, send_once=send_once,
                         headers=_caller_headers, timeout=_timeout, **kwargs,
                     )
                 if resp.status in (429, 430):
@@ -1850,20 +1901,43 @@ class CariadBaseClient:
                             _RETRY_AFTER_MIN_S, min(_retry_after, _LOCKOUT_429_S)
                         )
                         _LOGGER.debug(
-                            "Rate limited (429) with Retry-After %ds — honouring"
-                            " it instead of retrying (holding %ds)",
-                            _retry_after, _hold,
+                            "Rate limited (429) from %s with Retry-After %ds —"
+                            " honouring it instead of retrying (holding %ds)",
+                            _redact_url(url), _retry_after, _hold,
                         )
                         self._enter_rate_lockout(_hold, 429, _redact_url(url))
+                    elif _send_once:
+                        # #2241 (@driemeier) — sent once (see ``send_once``). A refused command
+                        # went out up to four times (5/10/20 s), and four
+                        # refusals paused every request of the account for 30
+                        # minutes, the reads included. In that report the same
+                        # pause came from the Škoda warning-lights read, an
+                        # optional one, and a flash a minute later was refused
+                        # locally. Now such a call is one request: the 429 is
+                        # raised below and the caller decides, with no account
+                        # lockout. A 430, a Retry-After, or a regular read that
+                        # keeps getting 429 still start one as before.
+                        _LOGGER.debug(
+                            "Rate limited (429) from %s on a %s — not sending"
+                            " it again and not pausing the account",
+                            _redact_url(url), method.upper(),
+                        )
                     elif _attempt < 3:
                         # No instruction from the server: unchanged behaviour,
                         # because a bare 429 can still be a momentary burst and
                         # giving up on it would lose reads that work today.
                         wait = (2 ** _attempt) * 5
-                        _LOGGER.debug("Rate limited (429) — retrying in %ds", wait)
+                        # #1850 (@indigomejor) — name the call, masked like the
+                        # lockout warning: two 429s 0.14 s apart in one poll
+                        # could not be told apart from this line alone.
+                        _LOGGER.debug(
+                            "Rate limited (429) from %s — retrying in %ds",
+                            _redact_url(url), wait,
+                        )
                         await asyncio.sleep(wait)
                         return await self._request(
                             method, url, retry=retry, _attempt=_attempt + 1,
+                            send_once=send_once,
                             headers=_caller_headers, timeout=_timeout, **kwargs,
                         )
                     else:
@@ -1872,7 +1946,18 @@ class CariadBaseClient:
                 if resp.status == 430:
                     # explicit hard lockout signal — long account-scoped hold (B4)
                     self._enter_rate_lockout(_LOCKOUT_430_S, 430, _redact_url(url))
-                if resp.status in (500, 502, 503, 504):
+                if resp.status in (500, 502, 503, 504) and _send_once:
+                    # #2241 — a command is not sent again after a server error.
+                    # The backend accepts a command and runs it on the car
+                    # later, so a 5xx does not show whether this one already
+                    # reached the car; a repeat 3, 6 and 12 s later could flash,
+                    # honk or wake it a second time. The error is raised below
+                    # and the caller decides.
+                    _LOGGER.debug(
+                        "Server error %d from %s on a %s — not sending it again",
+                        resp.status, _redact_url(url), method.upper(),
+                    )
+                elif resp.status in (500, 502, 503, 504):
                     # #1973 — see ``_5XX_SUPPRESS_RETRIES_AFTER``. One attempt
                     # always goes out; only the RETRIES are withheld, and only
                     # from a URL that already spent the whole budget for nothing.
@@ -1882,26 +1967,35 @@ class CariadBaseClient:
                     if _attempt >= 3:
                         # Budget fully spent on 5xx — remember it for next poll.
                         _budget_memory[_budget_key] = _spent + 1
+                        self._5xx_stamps()[_budget_key] = time.time()
                     elif _spent >= _5XX_SUPPRESS_RETRIES_AFTER:
                         if _attempt == 0:
+                            # Still failing: the entry is current, not old.
+                            self._5xx_stamps()[_budget_key] = time.time()
                             _LOGGER.debug(
-                                "Server error %d — not retrying: this endpoint"
-                                " spent its whole retry budget on each of the"
-                                " last %d poll(s) without succeeding",
-                                resp.status, _spent,
+                                "Server error %d from %s — not retrying: this"
+                                " endpoint spent its whole retry budget on each"
+                                " of the last %d poll(s) without succeeding",
+                                resp.status, _redact_url(url), _spent,
                             )
                     else:
                         wait = (2 ** _attempt) * 3
-                        _LOGGER.debug("Server error %d — retrying in %ds", resp.status, wait)
+                        _LOGGER.debug(
+                            "Server error %d from %s — retrying in %ds",
+                            resp.status, _redact_url(url), wait,
+                        )
                         await asyncio.sleep(wait)
                         return await self._request(
                             method, url, retry=retry, _attempt=_attempt + 1,
+                            send_once=send_once,
                             headers=_caller_headers, timeout=_timeout, **kwargs,
                         )
                 elif resp.status in (200, 201, 202, 204, 207):
                     # #1973 — a real answer withdraws the mark, so a transient
                     # outage costs the suppression only until the next good poll.
-                    self._5xx_memory().pop(_5xx_budget_key(method, url), None)
+                    _ok_key = _5xx_budget_key(method, url)
+                    self._5xx_memory().pop(_ok_key, None)
+                    self._5xx_stamps().pop(_ok_key, None)
                 if resp.status == 204:
                     self._capture_rate_limit_headers(resp.headers)
                     return None
@@ -1916,7 +2010,17 @@ class CariadBaseClient:
                     return await resp.json()
                 return await resp.text()
         except _TRANSIENT_NET_ERRORS as err:
-            if _attempt < 3:
+            if _send_once:
+                # #2241 — the same for a broken connection: a timeout, a
+                # dropped connection or a broken answer can come after the
+                # command was delivered. A failed connect could not have, but
+                # its repeat would run the command up to 21 s after the press,
+                # possibly next to a second press, so it is not repeated either.
+                _LOGGER.debug(
+                    "Transient network error (%s) on a %s — not sending it again",
+                    type(err).__name__, method.upper(),
+                )
+            elif _attempt < 3:
                 wait = (2 ** _attempt) * 3
                 _LOGGER.debug(
                     "Transient network error (%s) — retrying in %ds",
@@ -1926,6 +2030,7 @@ class CariadBaseClient:
                 await asyncio.sleep(wait)
                 return await self._request(
                     method, url, retry=retry, _attempt=_attempt + 1,
+                    send_once=send_once,
                     headers=_caller_headers, timeout=_timeout, **kwargs,
                 )
             # drop the raw {err} — it would sit in self.body; class name suffices.
@@ -2345,6 +2450,47 @@ class CariadBaseClient:
             store = {}
             self._5xx_spent = store  # type: ignore[attr-defined]
         return store
+
+    def _5xx_stamps(self) -> dict[str, float]:
+        """#1973 — last-confirmed time per entry of ``_5xx_memory``."""
+        store = getattr(self, "_5xx_spent_at", None)
+        if store is None:
+            store = {}
+            self._5xx_spent_at = store  # type: ignore[attr-defined]
+        return store
+
+    def export_5xx_memory(self) -> dict[str, dict[str, Any]]:
+        """#1973 — the 5xx retry memory in the form the vehicle cache stores.
+
+        Entries older than 24 h are left out.
+        """
+        from ..vehicle_cache import RETRY_5XX_MAX_AGE_S, retry_memory_to_cache
+
+        return retry_memory_to_cache(
+            self._5xx_memory(), self._5xx_stamps(), time.time(),
+            RETRY_5XX_MAX_AGE_S,
+        )
+
+    def restore_5xx_memory(self, raw: Any) -> int:
+        """#1973 — load a saved retry memory. Never raises; returns the number
+        of entries taken over. An entry the live client already holds wins, and
+        the keys are never logged (they contain the VIN)."""
+        from ..vehicle_cache import RETRY_5XX_MAX_AGE_S, retry_memory_from_cache
+
+        try:
+            restored = retry_memory_from_cache(raw, time.time(), RETRY_5XX_MAX_AGE_S)
+            memory = self._5xx_memory()
+            stamps = self._5xx_stamps()
+            taken = 0
+            for key, (spent, at) in restored.items():
+                if key in memory:
+                    continue
+                memory[key] = spent
+                stamps[key] = at
+                taken += 1
+            return taken
+        except Exception:  # noqa: BLE001
+            return 0
 
     def _capture_rate_limit_headers(self, headers: Any) -> None:
         """v1.19.1 — Read X-RateLimit-* headers from a response.

@@ -301,6 +301,45 @@ def _valid_marketing_callback(url: str) -> bool:
         return False
     return (parts.path or "") in _MARKETING_CALLBACK_PATHS
 
+
+# The single-page marketing question the identity provider has shown since late
+# October 2026 to accounts that never answered it (first seen on SEAT and CUPRA
+# accounts). Unlike the older page it carries no ``callback=``; it carries
+# ``relayState`` and ``state``, and its "not now" button posts exactly those two
+# fields to the same path plus ``/skip``. Nothing is granted by that POST — it is
+# the decline, the same outcome the callback-follow above produces.
+_MARKETING_CONSENT_PAGE_SUFFIX = "/login/ui/marketing-consent"
+
+
+def _marketing_consent_skip_request(
+    url: str,
+) -> tuple[str, list[tuple[str, str]]] | None:
+    """``(skip_url, form_fields)`` when *url* is the single-page marketing question.
+
+    Recognised only on https, only on the identity provider's own host, only
+    when the path ends in ``/login/ui/marketing-consent`` and only when both
+    ``relayState`` and ``state`` are present. The skip target is built from the
+    page's own host and path, never taken from anything the page names, so it
+    cannot point anywhere else. The ``/skip`` URL itself is not this page — its
+    path does not end in the suffix — so a re-landing there cannot trigger a
+    second POST.
+    """
+    parts = urlparse(url)
+    if parts.scheme != "https":
+        return None
+    if (parts.netloc or "").lower() != (urlparse(_IDENTITY_BASE).netloc or "").lower():
+        return None
+    path = (parts.path or "").rstrip("/")
+    if not path.endswith(_MARKETING_CONSENT_PAGE_SUFFIX):
+        return None
+    query = parse_qs(parts.query)
+    relay_state = query.get("relayState", [""])[0]
+    state = query.get("state", [""])[0]
+    if not relay_state or not state:
+        return None
+    skip_url = f"https://{parts.netloc}{path}/skip"
+    return skip_url, [("relayState", relay_state), ("state", state)]
+
 # Junk sentinels the portal uses for state STRINGS (no active session / single-
 # port car / infra not up / no reading). Any of these means "no value" → the
 # field stays None instead of surfacing the literal token as a phantom reading.
@@ -956,6 +995,82 @@ _CAPTURED_NAME_HINTS: tuple[str, ...] = (
     "captured_time", "capturedtime", "captured_utc",
 )
 
+# #2096 — a flat export is an unordered event log, so the "nearest capture entry
+# before the value" is an accident of list order. Two values can be tied to
+# their own capture time by KEY instead: the portal ships a ``timestamp`` entry
+# under a fixed key beside each of them, present in exactly the same exports as
+# the value (47 ID.7 exports, 2026-11; the same keys appear in a CUPRA Born
+# export). Value key -> key of its ``timestamp`` entry. The value NAMES pair the
+# same way (the UUIDs are the stable half, the names cover exports that carry
+# no ``key``).
+_SOC_TS_KEY = "3f5a294b-b672-3963-83d8-bfb54e5b943d"
+_ODO_TS_KEY = "067f539c-85fe-3067-9c29-d63e177e3712"
+_PAIRED_TS_BY_VALUE_KEY: dict[str, str] = {
+    "ac1108b1-b8cc-3db9-a663-03d387e42223": _SOC_TS_KEY,  # battery_level_HV.value
+    "2a9de7f7-a846-3d18-9883-650de9c4e4e1": _SOC_TS_KEY,  # battery_level_HV.state
+    "30cc36fd-71ca-3c09-9296-e94ebd47bd2b": _ODO_TS_KEY,  # mileage.value
+    "a04d086d-70bb-30c2-8361-68da66b4fd97": _ODO_TS_KEY,  # mileage.state
+}
+_PAIRED_TS_BY_NAME: dict[str, str] = {
+    "battery_level_hv.value": _SOC_TS_KEY,
+    "battery_level_hv.state": _SOC_TS_KEY,
+    "mileage.value": _ODO_TS_KEY,
+    "mileage.state": _ODO_TS_KEY,
+}
+_PAIRED_VALUE_UUIDS: frozenset[str] = frozenset({
+    "ac1108b1-b8cc-3db9-a663-03d387e42223",  # battery_level_HV.value
+    "30cc36fd-71ca-3c09-9296-e94ebd47bd2b",  # mileage.value
+})
+# Targets whose ``data_captured_at`` is shown only when the stamp is the value's
+# OWN (paired, or a real per-point stamp), never when it was borrowed from a
+# neighbouring capture entry. The stamp itself is recorded either way; the
+# borrowed ones are listed in ``field_captured_inherited`` (display only).
+_DISPLAY_OWN_STAMP_TARGETS: frozenset[str] = frozenset({"battery_soc", "odometer_km"})
+
+
+def _collect_paired_ts(payload: Any) -> dict[str, float]:
+    """Key -> time of the ``timestamp`` entry that pairs with a value (#2096).
+
+    Collected over the WHOLE payload before the walk, so the result cannot
+    depend on where in the list an entry sits. A key is returned only when the
+    file holds exactly one distinct time under it AND exactly one distinct
+    value under the paired value entries (``.value``, not ``.state``)."""
+    wanted = {_SOC_TS_KEY, _ODO_TS_KEY}
+    seen: dict[str, set[float]] = {}
+    values: dict[str, set[str]] = {}
+    stack: list[Any] = [payload]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            k = node.get("key")
+            if isinstance(k, str) and k.strip().lower() in wanted and "value" in node:
+                parsed = _parse_ts(node.get("value"))
+                if parsed is not None:
+                    seen.setdefault(k.strip().lower(), set()).add(parsed)
+            ts_key = _PAIRED_TS_BY_VALUE_KEY.get(str(k).strip().lower()) if k else None
+            name = node.get("dataFieldName")
+            if ts_key is None and isinstance(name, str):
+                ts_key = _PAIRED_TS_BY_NAME.get(name.strip().lower())
+            if ts_key is not None and "value" in node:
+                label = str(k or name).strip().lower()
+                if label.endswith(".value") or label in _PAIRED_VALUE_UUIDS:
+                    values.setdefault(ts_key, set()).add(str(node["value"]).strip())
+            stack.extend(v for v in node.values() if isinstance(v, (dict, list)))
+        elif isinstance(node, list):
+            stack.extend(v for v in node if isinstance(v, (dict, list)))
+    # A file with several snapshots (#465, #529) carries one entry per snapshot
+    # under the SAME key, and a flat list does not say which value belongs to
+    # which. One time for the whole file (the newest, or any other) would stamp
+    # every value with it and let the list order decide again, so a key that
+    # carries more than one distinct time pairs nothing. The same holds for a
+    # key whose file carries several distinct values: a time entry beside only
+    # one of them says nothing about the others.
+    return {
+        k: next(iter(v))
+        for k, v in seen.items()
+        if len(v) == 1 and len(values.get(k, ())) == 1
+    }
+
 # v2.17.4 — MEB/ID.x ships some data-points (notably the primary electric range,
 # EU dict UUID 0ca40e18 "Value of the primary range") under a GENERIC
 # ``dataFieldName`` ("value"/"unit"/…) that only the per-point ``key`` UUID
@@ -1158,6 +1273,7 @@ def _walk_fields(
     _contested_out: dict[str, set[str]] | None = None,
     _uuid_out: dict[str, set[str]] | None = None,
     _delivery_out: dict[str, set[str]] | None = None,
+    _inherited_out: set[str] | None = None,
 ) -> dict[str, str]:
     """Flatten the EU Data Act dataset into ``{field_name: value}``.
 
@@ -1237,12 +1353,19 @@ def _walk_fields(
     # a running ``car_captured_time`` marker in the flat event-log rather than
     # its OWN sibling timestamp — that ts is order-dependent (VW reorders the log
     # between exports), so it must not be trusted to decide a value conflict (#465).
-    best: dict[str, tuple[str, float, bool, bool]] = {}
+    best: dict[str, tuple[str, float, bool, bool, bool]] = {}
     # #1088 — per-name value occurrence counts, so a contest with a clear
     # majority (the same reading repeated) can be resolved by mode instead of
     # left ambiguous. Only consulted for names that end up contested.
     counts: dict[str, dict[str, int]] = {}
+    # #2204 — per name and per value, the content UUIDs of the points that
+    # delivered that value under that name. A Scout row shows the winning value,
+    # so it may name only the keys of the points that sent THAT value: a point
+    # whose value lost (older, or outvoted by #1088) and a sibling attribute of
+    # the same name never lend their key to the row.
+    value_uuids: dict[str, dict[str, set[str]]] = {}
     dataset_ts = _dataset_captured_ts(payload)  # a11: dataset-level freshness floor
+    paired_ts = _collect_paired_ts(payload)  # #2096: key-paired capture times
 
     def add(
         name: Any,
@@ -1250,6 +1373,8 @@ def _walk_fields(
         ts: float | None,
         ts_real: bool,
         ts_inherited: bool = False,
+        ts_shown_inherited: bool | None = None,
+        point_uuid: str = "",
     ) -> None:
         if not (isinstance(name, str) and name and value is not None):
             return
@@ -1257,6 +1382,10 @@ def _walk_fields(
             return
         vc = counts.setdefault(name, {})
         vc[str(value)] = vc.get(str(value), 0) + 1
+        if point_uuid:
+            value_uuids.setdefault(name, {}).setdefault(str(value), set()).add(
+                point_uuid
+            )
         # NO-SUPPRESSION (hard rule): sentinels ("no reading" / uint-max) must
         # NOT be dropped from the flattened surface here — that removed the
         # field from raw_unmapped (Scout) entirely, even for fields we never
@@ -1266,9 +1395,16 @@ def _walk_fields(
         cand = ts if ts is not None else float("-inf")
         cand_real = ts_real and ts is not None
         cand_inh = bool(ts_inherited) and cand_real
+        # #2096 display only: was the stamp borrowed from a running marker? Kept
+        # apart from ``cand_inh`` so that the conflict choice stays exactly as it
+        # was (the UUID alias add never passed ``ts_inherited``).
+        cand_shown = (
+            bool(ts_inherited if ts_shown_inherited is None else ts_shown_inherited)
+            and cand_real
+        )
         prev = best.get(name)
         if prev is None:
-            best[name] = (str(value), cand, cand_real, cand_inh)
+            best[name] = (str(value), cand, cand_real, cand_inh, cand_shown)
             return
         # #529: ALL fields (incl. monotonic odometer/mileage) resolve by genuine
         # freshness so they come from the same snapshot. Cross-poll monotonic
@@ -1297,9 +1433,9 @@ def _walk_fields(
                 # unchanged, so this is observation only — reconcile overrides it.
                 _contested_out.setdefault(name, set()).update({prev[0], str(value)})
             if cand >= prev[1]:
-                best[name] = (str(value), cand, True, cand_inh)
+                best[name] = (str(value), cand, True, cand_inh, cand_shown)
         elif cand_real and not prev_real:
-            best[name] = (str(value), cand, True, cand_inh)  # real beats floor
+            best[name] = (str(value), cand, True, cand_inh, cand_shown)  # real beats floor
         elif not cand_real and not prev_real:
             # #529 S5/S6: no real ts on either → append-ordered log ⇒ last wins.
             # #1088: but when the two values DISAGREE and neither carries a real
@@ -1316,7 +1452,7 @@ def _walk_fields(
                 and not _is_envelope_noise(name)
             ):
                 _contested_out.setdefault(name, set()).update({prev[0], str(value)})
-            best[name] = (str(value), cand, False, False)
+            best[name] = (str(value), cand, False, False, False)
         # else: incumbent is real and candidate is not → keep the real one.
 
     def walk(
@@ -1340,6 +1476,20 @@ def _walk_fields(
                         break
             # data-point shape: {dataFieldName|name: X, value: Y}
             fname = node.get("dataFieldName") or node.get("name")
+            # #2096 — a paired value (battery_level_HV / mileage) takes the time
+            # of its OWN ``timestamp`` entry, found by key, as a genuine own
+            # stamp. Without that entry it keeps whatever it inherited, which is
+            # then reported as inherited (and so never as its capture time).
+            _pair_key = node.get("key")
+            _pair_uuid = _PAIRED_TS_BY_VALUE_KEY.get(
+                _pair_key.strip().lower() if isinstance(_pair_key, str) else ""
+            ) or _PAIRED_TS_BY_NAME.get(
+                fname.strip().lower() if isinstance(fname, str) else ""
+            )
+            if _pair_uuid is not None and "value" in node and not own_ts:
+                _pt = paired_ts.get(_pair_uuid)
+                if _pt is not None:
+                    ts, ts_real, ts_inh = _pt, True, False
             # #1195 — a battery_state_report.soc point keyed by a known
             # "SoC at charge start" UUID must NOT feed the live-SoC pool (its stale
             # value is re-stamped fresh at charge start and would out-freshen the
@@ -1374,17 +1524,10 @@ def _walk_fields(
                 elif own_ts:
                     _delivery_out.setdefault("valueless", set()).add(fname.strip())
             if fname is not None and "value" in node:
-                add(fname, node.get("value"), ts, ts_real, ts_inh)
-                # v2.17.4/v2.17.5 — when the leaf name is a GENERIC token, also key
-                # by the per-point ``key`` UUID so points that collide on a bare
-                # name (many "value" points on MEB/ID.x) don't collapse and first()
-                # can resolve them by UUID (e.g. 0ca40e18 → primary range). Only
-                # UUIDs we actually MAP are aliased (_MAPPED_UUIDS) — aliasing every
-                # generic point flooded the Scout with unmapped UUID rows (2.17.4
-                # regression). Lowercased to match the dictionary + mapping forms.
+                # Lowercased to match the dictionary + mapping forms.
                 pkey = node.get("key")
                 pkey_l = pkey.strip().lower() if isinstance(pkey, str) else ""
-                # #1100-#1117 — record which content-UUID a GENERIC leaf came
+                # #1100-#1117 — record which content-UUID a data point came
                 # from, so the Scout report can name it. Ten different opening
                 # UUIDs share the bare ``open`` leaf, so a report that says only
                 # "open" is the same row for every reporter and nobody — us
@@ -1393,13 +1536,29 @@ def _walk_fields(
                 # field name or mapping (the value is annotated at report time,
                 # see raw_unmapped_fields); it just stops throwing away the one
                 # piece of information that makes the row actionable.
-                if (
-                    _uuid_out is not None
-                    and pkey_l
-                    and isinstance(fname, str)
-                    and fname.strip().lower() in _GENERIC_FIELD_NAMES
-                ):
-                    _uuid_out.setdefault(fname, set()).add(pkey_l)
+                #
+                # #2204 — recorded for every named point, under exactly the
+                # names its value is stored under (the name here, the container
+                # path below), not only for the generic names, and handed to
+                # ``add`` with the value so that only the keys of the points
+                # that sent the shown value reach the row (``value_uuids``). The
+                # Scout looked any other name up by its last segment, so
+                # ``battery_level.value`` on a CUPRA Raval was shown with the
+                # UUID of the range point, the one point there named just
+                # ``value``, and the reporter read it as the field's own. Only a
+                # UUID-shaped key counts, because the report labels it ``uuid``.
+                _point_uuid = pkey_l if _ENVELOPE_UUID_RE.match(pkey_l) else ""
+                add(
+                    fname, node.get("value"), ts, ts_real, ts_inh,
+                    point_uuid=_point_uuid,
+                )
+                # v2.17.4/v2.17.5 — when the leaf name is a GENERIC token, also key
+                # by the per-point ``key`` UUID so points that collide on a bare
+                # name (many "value" points on MEB/ID.x) don't collapse and first()
+                # can resolve them by UUID (e.g. 0ca40e18 → primary range). Only
+                # UUIDs we actually MAP are aliased (_MAPPED_UUIDS) — aliasing every
+                # generic point flooded the Scout with unmapped UUID rows (2.17.4
+                # regression).
                 # Alias by UUID for (a) generic-leaf points whose UUID we map, OR
                 # (b) the charge power / charge rate encoding UUIDs regardless of
                 # leaf name: the SAME dataFieldName (battery_state_report.charge_power
@@ -1413,7 +1572,8 @@ def _walk_fields(
                      and pkey_l in _MAPPED_UUIDS)
                     or pkey_l in _SCALE_ENCODING_UUIDS
                 ):
-                    add(pkey_l, node.get("value"), ts, ts_real)
+                    add(pkey_l, node.get("value"), ts, ts_real,
+                        ts_shown_inherited=ts_inh)
                     # v2.24.2 (#959, #960, #961) — record the pair as synonyms,
                     # exactly like the container-qualified branch below already
                     # did. Without it the bare generic leaf was never reclaimed
@@ -1440,7 +1600,12 @@ def _walk_fields(
                 # synonym is reclaimed by first()'s synonym-collapse so it does not
                 # become a new chronic raw_unmapped re-reporter.
                 if prefix and not in_array:
-                    add(prefix, node.get("value"), ts, ts_real, ts_inh)
+                    # #2204 — the qualified key carries the same point's UUID,
+                    # so the Scout names it when this spelling is the row shown.
+                    add(
+                        prefix, node.get("value"), ts, ts_real, ts_inh,
+                        point_uuid=_point_uuid,
+                    )
                     # Record the bare/qualified pair as EXPLICIT synonyms of each
                     # other (bidirectional). They come from THIS one physical node,
                     # so first()'s synonym-collapse is precise: it never touches a
@@ -1514,14 +1679,23 @@ def _walk_fields(
                 winner = ranked[0][1]
                 prev = best.get(name)
                 if prev is not None:
-                    best[name] = (winner, prev[1], prev[2], prev[3])
+                    best[name] = (winner, prev[1], prev[2], prev[3], prev[4])
                 del _contested_out[name]
+    if _uuid_out is not None:
+        # #2204 — only the keys of the points that sent the value the row shows,
+        # taken after the #1088 mode pass above, which can change that value.
+        for name, entry in best.items():
+            keys = value_uuids.get(name, {}).get(entry[0])
+            if keys:
+                _uuid_out.setdefault(name, set()).update(keys)
     if _ts_out is not None:
         # Expose only GENUINE (real) per-point capture timestamps; floor/unknown
         # (-inf) carry no snapshot identity and must not constrain last_seen.
-        for k, (_v, ts_v, ts_real_v, _inh_v) in best.items():
+        for k, (_v, ts_v, ts_real_v, _inh_v, shown_v) in best.items():
             if ts_real_v:
                 _ts_out[k] = ts_v
+                if shown_v and _inherited_out is not None:
+                    _inherited_out.add(k)
     return {k: v[0] for k, v in best.items()}
 
 
@@ -2233,6 +2407,7 @@ def map_dataset_to_vehicle_data(
     field_syn: dict[str, set[str]] | None = None,
     contested: dict[str, set[str]] | None = None,
     field_uuids: dict[str, set[str]] | None = None,
+    field_ts_inherited: set[str] | None = None,
 ) -> VehicleData:
     """Map a curated subset of EU Data Act fields onto ``VehicleData``.
 
@@ -2290,6 +2465,13 @@ def map_dataset_to_vehicle_data(
                 iso = _epoch_or_iso(str(ts))
                 if iso:
                     d.field_captured_ts[attr] = iso
+                    # #2096 — recorded as before; the display alone leaves out
+                    # a stamp borrowed from a neighbouring list entry.
+                    if attr in _DISPLAY_OWN_STAMP_TARGETS:
+                        if chosen in (field_ts_inherited or ()):
+                            d.field_captured_inherited[attr] = True
+                        else:
+                            d.field_captured_inherited.pop(attr, None)
         for cand in [c for c in (chosen, *names) if c]:
             vals = (contested or {}).get(cand)
             if vals and len(vals) > 1:
@@ -3628,6 +3810,9 @@ def map_dataset_to_vehicle_data(
         _csv = _cs.strip().upper().replace("CLIMATISATION_STATE_", "")
         if _csv and _csv != "INVALID":
             d.climatisation_state = _csv
+            # #1881 - keep the leaf's own capture time (recorded here, not in
+            # first(), so an INVALID state never records one).
+            _record("climatisation_state", _matched[0], ("climatisation_state",))
             if d.climatisation_active is None:
                 # Scout 2026-09-25 (#1492, Touareg eHybrid) — a car can report
                 # "error" here (paired with climatisation_state_error_code below);
@@ -3642,6 +3827,10 @@ def map_dataset_to_vehicle_data(
         _crv = _clim_reason.strip().upper().replace("CLIMATISATION_REASON_TRIGGER_", "").replace("CLIMATISATION_REASON_", "")
         if _crv and _crv != "INVALID":
             d.climatisation_reason = _crv
+            _record(
+                "climatisation_reason", _matched[0],
+                ("climatisation_reason_trigger", "climatisation_reason"),
+            )
     # Scout 2026-09-28 (#1603, VW Passat eTSI) — the modern portal also ships a
     # bare climate on/off flag `climacontrol` ("true"/"false"). Official dict
     # 993a7694 (type=boolean): "Heating in the vehicle is in the preheating
@@ -6016,13 +6205,17 @@ def map_dataset_to_vehicle_data(
             us map the field the moment one of them is pinned down. The field
             NAME is untouched (mappings key on it); only the displayed value
             gains the suffix.
+
+            #2204 — looked up by the exact name only. The fallback to the last
+            name segment gave ``battery_level.value`` the UUIDs of all points
+            named just ``value`` and ``battery_level.state`` those of all
+            points named ``state``: keys of other points, shown as the field's
+            own. A name without a recorded UUID now shows its value alone.
             """
             if key.rsplit(".", 1)[-1] in ("user_id", "vin"):
                 return "<redacted>"
             raw_value = str(fields[key])
-            uuids = (field_uuids or {}).get(key) or (field_uuids or {}).get(
-                key.rsplit(".", 1)[-1]
-            )
+            uuids = (field_uuids or {}).get(key)
             if not uuids:
                 return raw_value
             # Short form: the first 8 hex chars identify the dictionary entry.
@@ -6044,6 +6237,19 @@ def map_dataset_to_vehicle_data(
 
 
 # ── The connector ──────────────────────────────────────────────────────────
+
+def _raise_if_server_error(status: object, brand: str) -> None:
+    """#1848 — raise the 5xx class for a server error during the sign-in.
+
+    A server error is not a step the user could take. Raised as a refusal
+    it asked for a new sign-in and was never retried, and on VW and Audi
+    EU it was handed on as the attestation refusal; as
+    ``UpstreamUnavailableError`` it is retried until the portal answers
+    again. Only an int counts, since test doubles may carry anything.
+    """
+    if isinstance(status, int) and not isinstance(status, bool) and status >= 500:
+        raise UpstreamUnavailableError(status, brand=brand)
+
 
 class EUDataActConnector:
     """Cookie-authenticated VW EU Data Act portal client.
@@ -6072,6 +6278,10 @@ class EUDataActConnector:
         self._login_gen: int = 0
         self._login_error: BaseException | None = None
         self._session = session
+        # #1848 — the brand as the user knows it, for messages that reach
+        # the UI; ``_state`` below is the portal's country__language__brand
+        # handshake value and reads as noise there.
+        self._brand_label = brand.lower()
         cfg = _EUDA_BRANDS.get(brand.lower())
         if cfg is None:
             # Unknown brand → VW client with a brand-derived state suffix.
@@ -6178,6 +6388,11 @@ class EUDataActConnector:
         # a user can tell a fresh delivery from a re-read. None when the chosen
         # file's listing entry carried no readable creation time.
         self.last_dataset_created_at: str | None = None
+        # #2209 - how many ``_no_content_found`` placeholders the last listing
+        # held that are NEWER than the file we read (all of them when no file
+        # was read). None until a listing held a placeholder or a file with a
+        # creation time was read.
+        self.last_newer_empty_files: int | None = None
         # v4.7.11 (#465 BooM80) — last dataset's field-delivery honesty. VW's
         # EU-DA export can ship a data point's NAME + capture timestamp but omit
         # the ``value`` (BooM80's official export: 10 names, only 3 valued), so
@@ -6387,9 +6602,11 @@ class EUDataActConnector:
         Port of ``idk._skip_marketing_consent`` (evcc PR #29980) to the EU Data
         Act portal channel. The marketing-consent page's URL carries an OIDC
         ``callback=`` param; following it completes the login on the "not now"
-        path — no marketing scopes granted, nothing accepted. Returns the new
+        path — no marketing scopes granted, nothing accepted. The newer
+        single-page variant without a callback is declined by
+        ``_decline_marketing_consent_page`` instead. Returns the new
         ``(landing_url, html, status)`` on success, or ``None`` when the landing
-        is NOT a marketing page, carries no callback, or the follow fails — the
+        is NOT a marketing page, carries neither shape, or the follow fails — the
         caller then falls through to the existing ``MarketingConsentError`` (safe,
         no regression). The legal T&C page is intentionally NOT handled here — it
         has no "not now" path and auto-accepting it would assert legal consent on
@@ -6400,6 +6617,11 @@ class EUDataActConnector:
             return None
         callback = parse_qs(urlparse(landing_url).query).get("callback", [""])[0]
         if not callback:
+            skip_request = _marketing_consent_skip_request(landing_url)
+            if skip_request is not None:
+                return await self._decline_marketing_consent_page(
+                    landing_url, *skip_request, headers=headers,
+                )
             _LOGGER.debug(
                 "EU Data Act portal: marketing-consent page at %s has no callback"
                 " — cannot auto-skip, leaving it to the classifier",
@@ -6457,6 +6679,93 @@ class EUDataActConnector:
             "EU Data Act portal: skipped optional marketing consent "
             "(followed callback, granted no marketing scopes)"
         )
+        return result
+
+    async def _decline_marketing_consent_page(
+        self,
+        page_url: str,
+        skip_url: str,
+        fields: list[tuple[str, str]],
+        *,
+        headers: dict[str, str],
+    ) -> tuple[str, str, int] | None:
+        """Press "not now" on the single-page marketing question, once.
+
+        One POST of ``relayState`` and ``state`` to the page's own ``/skip``
+        path, sent by hand without following redirects, with Referer and Origin
+        on the identity host the way the page's own form sends them. Only a
+        redirect counts as declined; its target must pass the same https and
+        host allowlist as every other login hop before the remaining chain is
+        walked to the portal callback. Origin is not carried past the POST — a
+        browser drops it on the GET that follows a redirect.
+
+        Called at most once per login, from the single place the landing is
+        checked. If the page comes back after the POST, the result is returned
+        unchanged and the caller's classifier raises ``MarketingConsentError``:
+        there is no second POST and no loop. Any failure returns ``None``, which
+        leaves the original landing to the same classifier. Nothing is granted
+        on the user's behalf; the legal terms page is not handled here.
+        """
+        page = urlparse(page_url)
+        post_headers = {
+            k: v for k, v in headers.items() if k.lower() not in ("referer", "origin")
+        }
+        post_headers["Referer"] = page_url
+        post_headers["Origin"] = f"https://{page.netloc}"
+        try:
+            async with self._session.post(
+                skip_url,
+                data=fields,
+                headers=post_headers,
+                allow_redirects=False,
+                timeout=ClientTimeout(total=_TIMEOUT_S),
+            ) as resp:
+                status = resp.status
+                location = resp.headers.get("Location", "")
+            if status not in _REDIRECT_STATUSES or not location:
+                _LOGGER.debug(
+                    "EU Data Act portal: declining the marketing question at %s"
+                    " answered HTTP %s without a redirect — leaving it to the"
+                    " classifier",
+                    _safe_url(page_url), status,
+                )
+                return None
+            next_url = urljoin(skip_url, location)
+            next_parts = urlparse(next_url)
+            if next_parts.scheme != "https" or not _is_login_host(next_parts.netloc):
+                _LOGGER.debug(
+                    "EU Data Act portal: declining the marketing question"
+                    " redirected to %s, outside the login hosts — not following"
+                    " it, leaving it to the classifier",
+                    (next_parts.netloc or "?").lower(),
+                )
+                return None
+            follow_headers = {
+                k: v for k, v in headers.items() if k.lower() not in ("referer", "origin")
+            }
+            follow_headers["Referer"] = skip_url
+            result = await self._follow_login_redirects(
+                "GET", next_url, headers=follow_headers,
+            )
+        except Exception as exc:  # noqa: BLE001
+            # Type only: a client error's str() can embed relayState or state.
+            _LOGGER.debug(
+                "EU Data Act portal: declining the marketing question failed (%s)",
+                type(exc).__name__,
+            )
+            return None
+        if _marketing_consent_skip_request(result[0]) is not None:
+            _LOGGER.debug(
+                "EU Data Act portal: the marketing question at %s came back after"
+                " declining it once — not posting again",
+                _safe_url(result[0]),
+            )
+        else:
+            _LOGGER.debug(
+                "EU Data Act portal: declined the optional marketing question"
+                " (no consent given) → %s",
+                _safe_url(result[0]),
+            )
         return result
 
     async def _request_login_redirects(
@@ -6759,7 +7068,7 @@ class EUDataActConnector:
                 # ONLY connection/timeouts map to transient. asyncio.TimeoutError
                 # is an alias of the builtin TimeoutError on py3.11+, so it is
                 # covered.
-                transient = UpstreamUnavailableError(504, brand=self._state)
+                transient = UpstreamUnavailableError(504, brand=self._brand_label)
                 self._login_error = transient
                 self._login_gen += 1
                 raise transient from exc
@@ -6836,7 +7145,12 @@ class EUDataActConnector:
             allow_redirects=True, timeout=ClientTimeout(total=_TIMEOUT_S),
         ) as resp:
             signin_url = str(resp.url)
+            signin_status = getattr(resp, "status", None)
             signin_html = await resp.text(errors="replace")
+        # #1848 — a server error before any credential was sent is the
+        # portal's side. Parsed as a form it read as "could not parse the
+        # sign-in form", a refusal that is never retried.
+        _raise_if_server_error(signin_status, self._brand_label)
 
         # 2. Read the sign-in page and work out WHICH page it is before
         #    assuming. #1947 — on 2026-10-26 the portal replaced the two-step
@@ -6886,7 +7200,11 @@ class EUDataActConnector:
                 allow_redirects=True, timeout=ClientTimeout(total=_TIMEOUT_S),
             ) as resp:
                 authenticate_url = str(resp.url)
+                identifier_status = getattr(resp, "status", None)
                 authenticate_html = await resp.text(errors="replace")
+            # #1848 — same for the identifier step: a 5xx here read as "no
+            # password form returned (check email address ...)".
+            _raise_if_server_error(identifier_status, self._brand_label)
 
             # 3. POST credentials (password step). The hmac on this page is a
             #    FRESH one bound to the password session.
@@ -6910,6 +7228,20 @@ class EUDataActConnector:
                 data=fields2,
                 headers={**headers, "Referer": authenticate_url},
             )
+
+        # #1848 — a 5xx landing is the portal's server error. Checked before
+        # the consent, terms and marketing handlers below: they read the page
+        # and can POST a form from it, and a server error page is no
+        # interstitial to accept. The same check after them covers a landing
+        # that only an interstitial step produced.
+        if isinstance(status, int) and status >= 500:
+            self.last_login_interaction = ""
+            _LOGGER.warning(
+                "EU Data Act portal: login did not complete — "
+                "landing=%s status=%s (server error)",
+                _safe_url(landing), status,
+            )
+            _raise_if_server_error(status, self._brand_label)
 
         # 3b. (#527, v2.15.5) — generic OAuth/IDP consent grant page. After
         # correct credentials the IDP can interject a server-rendered consent
@@ -6962,8 +7294,11 @@ class EUDataActConnector:
         # ``callback=`` that, when followed, completes the login WITHOUT granting
         # marketing scopes (the "not now" path). Port of idk._skip_marketing_consent
         # (evcc PR #29980) to the portal channel. Safe no-op: only fires on a
-        # detected marketing page that actually carries a callback — otherwise it
-        # returns None and we fall through to the existing MarketingConsentError.
+        # detected marketing page that carries a callback, or on the single-page
+        # variant with relayState + state (declined with ONE POST to its /skip) —
+        # otherwise it returns None and we fall through to the existing
+        # MarketingConsentError. Called once here and nowhere else, so a page
+        # that comes back after the decline is never posted a second time.
         skipped = await self._skip_marketing_consent_landing(landing, headers)
         if skipped is not None:
             landing, landing_html, status = skipped
@@ -6985,6 +7320,19 @@ class EUDataActConnector:
             or urlparse(landing).netloc != portal_host
         )
         if landed_failed:
+            # #1848 — status first, as at the two steps before. The
+            # classifier below matches short substrings ("2fa", "throttl",
+            # "onboarding") in the URL and the page, so an error page could
+            # pass for a step the user has to take. A 5xx is the portal's own
+            # server error whatever the page says, and not an interaction.
+            if isinstance(status, int) and status >= 500:
+                self.last_login_interaction = ""
+                _LOGGER.warning(
+                    "EU Data Act portal: login did not complete — "
+                    "landing=%s status=%s (server error)",
+                    _safe_url(landing), status,
+                )
+                _raise_if_server_error(status, self._brand_label)
             typed_exc, log_ctx = classify_portal_login_failure(
                 landing, landing_html
             )
@@ -7332,7 +7680,7 @@ class EUDataActConnector:
                             or resp.status in outage_statuses
                         ):
                             raise UpstreamUnavailableError(
-                                resp.status, brand=self._state
+                                resp.status, brand=self._brand_label
                             )
                         if resp.status == 401:
                             self._debug_dump_auth_state_on_401(
@@ -7612,11 +7960,15 @@ class EUDataActConnector:
         # (name, delivery_ts) per content file; keep array index as the tie/
         # fallback order so a listing with no timestamp behaves as before.
         cands: list[tuple[str, float | None, int]] = []
+        # #2209 - creation times of the listed placeholders, kept only to count
+        # how many are newer than the file that ends up being read.
+        placeholder_ts: list[float] = []
+        placeholder_total = 0
         for idx, f in enumerate(files):
             if not isinstance(f, dict):
                 continue
             name = f.get("name")
-            if isinstance(name, str) and not name.endswith(_NO_CONTENT_SUFFIX):
+            if isinstance(name, str):
                 # #529 step 4: prefer an explicit delivery timestamp over array
                 # order (the array is NOT guaranteed newest-last). createdOn is
                 # the portal's field (confirmed in the reference reader); accept
@@ -7627,7 +7979,19 @@ class EUDataActConnector:
                         dts = _parse_ts(f.get(tk))
                         if dts is not None:
                             break
-                cands.append((name, dts, idx))
+                if not name.endswith(_NO_CONTENT_SUFFIX):
+                    cands.append((name, dts, idx))
+                else:
+                    placeholder_total += 1
+                    if dts is not None:
+                        placeholder_ts.append(dts)
+        # #2209 - the count for THIS poll, set before any early return so no
+        # path keeps the value of an earlier poll. No file read yet: every
+        # listed placeholder is newer than nothing; None for an empty listing.
+        # It is replaced below once a file has been chosen.
+        self.last_newer_empty_files = (
+            placeholder_total if (files if isinstance(files, list) else []) else None
+        )
         if not cands:
             # #709 — distinguish the three "no usable file" cases so a stuck feed
             # is diagnosable: (a) the listing was empty, (b) the portal IS
@@ -7688,6 +8052,24 @@ class EUDataActConnector:
         chosen: str | None = None
         saw_outage = False
         for name in ranked[:_MAX_DATASET_FALLBACK]:
+            # #2208 — the download reaches the session directly (see its
+            # docstring), so the per-attempt guard in _get_json does not cover
+            # it. The metadata and the listing reads are two awaits before this
+            # loop and every download is another one: an unload during any of
+            # them closes the session under the running poll, and the next GET
+            # raised aiohttp's bare RuntimeError("Session is closed") into the
+            # error reporter. Checked right before each call, with no await
+            # between the check and the request; ``is True`` for the reason
+            # given in _get_json. No _note_no_data: the portal was not asked,
+            # so there is no outcome to record, and the entry is going away.
+            if getattr(self._session, "closed", False) is True:
+                _LOGGER.debug(
+                    "EU Data Act: the entry's session closed during the poll for "
+                    "%s, so no dataset was downloaded (the entry is unloading or "
+                    "reloading; the next setup gets a fresh session)",
+                    vin[-6:],
+                )
+                return d
             got, _transient, st = await self._download_dataset_raw(
                 vin, identifier, name, request_type
             )
@@ -7696,6 +8078,15 @@ class EUDataActConnector:
                 break
             if st is not None and st in _PORTAL_OUTAGE_STATUSES:
                 saw_outage = True
+        # #2209 - a file was chosen: count the placeholders listed after it;
+        # unknown when it has no creation time to compare against. With no
+        # file chosen the count set above (all listed placeholders) stands.
+        if chosen is not None:
+            _read_ts = next((c[1] for c in cands if c[0] == chosen), None)
+            self.last_newer_empty_files = (
+                sum(1 for t in placeholder_ts if t > _read_ts)
+                if _read_ts is not None else None
+            )
         if raw is None or chosen is None:
             # Every attempted dataset returned a transient outage / timeout — same
             # "don't burn the session, no data this poll" outcome as before.
@@ -7710,10 +8101,12 @@ class EUDataActConnector:
         field_ts: dict[str, float] = {}  # #529: resolved per-field capture ts
         field_syn: dict[str, set[str]] = {}  # v2.15.4: bare/qualified synonym map
         contested: dict[str, set[str]] = {}  # same capture time, disagreeing values
-        field_uuids: dict[str, set[str]] = {}  # generic-leaf -> content UUID(s)
+        field_uuids: dict[str, set[str]] = {}  # field name -> its points' content UUID(s)
         delivery: dict[str, set[str]] = {}  # #465: valued vs value-less names
+        ts_inherited: set[str] = set()  # #2096: stamps borrowed from a neighbour
         fields = _walk_fields(
-            payload, field_ts, field_syn, contested, field_uuids, delivery
+            payload, field_ts, field_syn, contested, field_uuids, delivery,
+            ts_inherited,
         )
         # #465 BooM80 — record the value/value-less split BEFORE the empty-dataset
         # early return, so the diagnostic reflects THIS parse even when VW shipped
@@ -7747,7 +8140,7 @@ class EUDataActConnector:
             except Exception:  # noqa: BLE001  # pragma: no cover - defensive
                 _LOGGER.debug("EU Data Act: raw-dataset archive hook failed")
         return map_dataset_to_vehicle_data(
-        fields, d, field_ts, field_syn, contested, field_uuids
+        fields, d, field_ts, field_syn, contested, field_uuids, ts_inherited
     )
 
     async def get_relation_nickname(self, vin: str) -> str | None:
@@ -7826,11 +8219,14 @@ def parse_export_zip(raw: bytes, vin: str, name: str = "export.zip") -> VehicleD
     field_ts: dict[str, float] = {}
     field_syn: dict[str, set[str]] = {}
     contested: dict[str, set[str]] = {}  # #1088 — same as get_vehicle_data
-    field_uuids: dict[str, set[str]] = {}  # generic-leaf -> content UUID(s)
-    fields = _walk_fields(payload, field_ts, field_syn, contested, field_uuids)
+    field_uuids: dict[str, set[str]] = {}  # field name -> its points' content UUID(s)
+    ts_inherited: set[str] = set()  # #2096
+    fields = _walk_fields(
+        payload, field_ts, field_syn, contested, field_uuids, None, ts_inherited
+    )
     if not fields:
         return d
     d.no_data = False  # real dataset parsed → mirror get_vehicle_data:3322
     return map_dataset_to_vehicle_data(
-        fields, d, field_ts, field_syn, contested, field_uuids
+        fields, d, field_ts, field_syn, contested, field_uuids, ts_inherited
     )

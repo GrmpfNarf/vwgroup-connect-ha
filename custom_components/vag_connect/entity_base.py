@@ -13,6 +13,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .cariad.api.graphql import VehicleImageFetcher
+from .cariad.vehicle_cache import CARRIED_NEVER_TOO_LONG, carried_too_long
 from .const import (
     COMPANION_NAME_TAG,
     COMPANION_NAV_MAX_AGE_S,
@@ -60,12 +61,27 @@ def _device_name(vehicle: dict, brand: str) -> str:
 # unavailable exactly when they need to read it (the whole car went dark, so did
 # the "last reported", "data source", error-reporter and connectivity entities).
 # Keyed by entity_description.key; custom classes set ``_stay_available_on_poll_failure``.
+#
+# #2209 — the EU Data Act portal's own feed diagnostics belong here too. A poll
+# whose file list holds only ``_no_content_found`` placeholders counts as a
+# failed poll, so after the tolerance and the stale-cache window "Portal feed
+# health" and the no-data counters went dark with everything else, at the one
+# moment they explain why. Only the portal sets their values; on a car read over
+# another channel they hold none, so there they read "unknown" during a failed
+# poll exactly as they do on a good one.
 _CONNECTION_STATUS_KEYS = frozenset({
     "last_updated_at",
     "last_seen_at",
     "data_source_channel",
     "error_reporter_count",
     "connection_active",
+    "portal_health",
+    "minutes_since_last_snapshot",
+    "last_snapshot_at",
+    "last_dataset_created_at",
+    "newer_empty_portal_files",
+    "last_no_data_at",
+    "no_data_count",
 })
 
 
@@ -337,15 +353,17 @@ class VagConnectEntity(CoordinatorEntity[VagConnectCoordinator]):
 
     def _eu_da_freshness_attributes(self) -> dict[str, Any]:
         """v4.7.11 (#465/#529/#1218 parity ADOPT) — per-value freshness for an
-        entity whose value THIS poll came from the EU Data Act portal.
+        entity whose value THIS poll came from the EU Data Act portal or a held
+        push source, or is a stamped volkswagen.de value.
 
         Portal readers expose per-value freshness; ours names it per entity. Only
-        for EU-DA-sourced values (``field_sources[data_key] == "eu_data_act"``)
-        and for values of a held push source (``_HELD_PUSH_SOURCES``): that
+        for EU-DA-sourced values (``field_sources[data_key] == "eu_data_act"``),
+        for values of a held push source (``_HELD_PUSH_SOURCES``): that
         class is an event snapshot that can be days old and carries a real
-        capture time in ``field_captured_ts``, so it is not a live read either.
-        Every other channel is a live read and the poll time is already the
-        capture time. Adds ``data_captured_at`` (ISO, only when a genuine
+        capture time in ``field_captured_ts``, so it is not a live read either;
+        and for stamped volkswagen.de values (last paragraph). Every other
+        channel is a live read and the poll time is already the capture time.
+        Adds ``data_captured_at`` (ISO, only when a genuine
         per-point timestamp survived onto this field), ``freshness_source``
         ("point" when it did, else "dataset") and ``ambiguous_reading`` (True
         only when the source shipped disagreeing candidates under one capture
@@ -374,21 +392,40 @@ class VagConnectEntity(CoordinatorEntity[VagConnectCoordinator]):
         from hours ago looks identical to a fresh one. It is the same question
         and the same answer for every platform, so it belongs here, once, rather
         than copied per platform. The gate does the limiting by itself: a
-        description without a ``data_key``, or a value from any other channel,
-        gets nothing. That is why no platform had to be touched to gain it.
+        description without a ``data_key``, a value from a channel not named
+        above, or a volkswagen.de value without a stamp, gets nothing. That is why no platform had to be touched to gain it.
+
+        The volkswagen.de channel is the exception to "every other channel is a
+        live read". Its status bodies are the car's last upload: a parked car
+        answers every poll with the same values and the same
+        ``carCapturedTimestamp``, so a battery level read a minute ago can have
+        been measured hours earlier. Its mappers record that stamp per value
+        (``_stamp_captured``), and such a value shows ``data_captured_at`` and
+        ``freshness_source: point`` like a portal value. A vw.de value without
+        a stamp gets nothing, as before: it has no "dataset" to fall back to.
         """
         desc = getattr(self, "entity_description", None)
         data_key = (getattr(desc, "data_key", "") if desc is not None else "") or ""
         from .cariad._channel_merge import is_held_source  # noqa: PLC0415
 
         source = self._field_source
+        stamped_live = source == "website_authproxy"
         if not data_key or (
             source != "eu_data_act" and not is_held_source(source)
+            and not stamped_live
         ):
             return {}
         attrs: dict[str, Any] = {}
         captured = self._vehicle.get("field_captured_ts")
         iso = captured.get(data_key) if isinstance(captured, dict) else None
+        if stamped_live and not (isinstance(iso, str) and iso):
+            return {}
+        # #2096 — a stamp borrowed from a neighbouring capture entry of the export
+        # moves with the list order: it stays in the snapshot for the readers that
+        # compare ages, but is not shown as THIS value's capture time.
+        borrowed = self._vehicle.get("field_captured_inherited")
+        if isinstance(borrowed, dict) and borrowed.get(data_key) is True:
+            iso = None
         if isinstance(iso, str) and iso:
             attrs["data_captured_at"] = iso
             attrs["freshness_source"] = "point"
@@ -398,6 +435,47 @@ class VagConnectEntity(CoordinatorEntity[VagConnectCoordinator]):
         if isinstance(ambiguous, dict) and isinstance(ambiguous.get(data_key), str):
             attrs["ambiguous_reading"] = True
         return attrs
+
+    def _carried_attributes(self) -> dict[str, Any]:
+        """#1917 — mark a value the last poll did not deliver but we still show.
+
+        ``carried_since`` is the time of the poll in which the value started
+        being carried (``field_carried_since``, set by ``reconcile``); it stays
+        the same until a fresh value arrives, so it does not bloat the recorder.
+        ``freshness_source`` reads "carried" then. The value itself is untouched.
+        """
+        desc = getattr(self, "entity_description", None)
+        data_key = (getattr(desc, "data_key", "") if desc is not None else "") or ""
+        carried = self._vehicle.get("field_carried_since")
+        if not data_key or not isinstance(carried, dict):
+            return {}
+        since = carried.get(data_key)
+        if not isinstance(since, str) or not since:
+            return {}
+        attrs: dict[str, Any] = {"freshness_source": "carried", "carried_since": since}
+        # #1917 — carried_stale: kept for at least as long as "Data stale
+        # after (hours)", the same figure the Data stale sensor uses. The
+        # value itself stays as it is. Not set for the fields that do not
+        # change on their own, and not without a usable threshold.
+        threshold = self._carried_threshold_s()
+        if threshold is not None and data_key not in CARRIED_NEVER_TOO_LONG:
+            attrs["carried_stale"] = data_key in carried_too_long(
+                self._vehicle, threshold
+            )
+        return attrs
+
+    def _carried_threshold_s(self) -> int | None:
+        """#1917 — the coordinator's stale threshold in seconds, or None."""
+        getter = getattr(self.coordinator, "_stale_threshold_s", None)
+        if not callable(getter):
+            return None
+        try:
+            value = getter()
+        except Exception:  # noqa: BLE001
+            return None
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+        return value
 
     def _platform_attributes(self) -> dict[str, Any] | None:
         """Per-platform attributes, merged into ``extra_state_attributes``.
@@ -458,6 +536,10 @@ class VagConnectEntity(CoordinatorEntity[VagConnectCoordinator]):
         fresh = self._eu_da_freshness_attributes()
         if fresh:
             attrs.update(fresh)
+
+        carried = self._carried_attributes()
+        if carried:
+            attrs.update(carried)
 
         own = self._platform_attributes()
         if own:

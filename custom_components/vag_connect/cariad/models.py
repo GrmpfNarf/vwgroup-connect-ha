@@ -52,16 +52,18 @@ BRAND_VW_EU = BrandConfig(
     name="volkswagen",
     client_id="a24fba63-34b3-4d43-b181-942111e6bda8@apps_vw-dilab_com",
     redirect_uri="weconnect://authenticated",
-    user_agent="Volkswagen/4.8.1-android/14",
+    user_agent="Volkswagen/4.10.1-android/14",
     api_base="https://emea.bff.cariad.digital",
     # scope from volkswagencarnet (upstream/volkswagencarnet, MIT) — confirmed working
     scope="openid profile badge cars dealers vin",
     # user_agent tracks the live We Connect build (fs-car endpoints reject stale
     # versions): 3.61.0 → 3.63.2 (v2.15.3) → 4.2.1 (App Atlas 2026-07) → 4.8.1
-    # (2026-11-18 dismantle). The live app UA literal is
+    # (2026-11-18 dismantle) → 4.10.1 (2026-11-24 dismantle, versionCode 410010).
+    # The live app UA literal is
     # ``Volkswagen/<version>-android/<os>`` (DEX-verified); _mbb_app_identity()
     # in vw_eu.py ships the same X-App-Version so the two channels agree.
-    # 0 new client-ids / endpoints 4.2.1 → 4.8.1.
+    # 0 new client-ids / endpoints 4.2.1 → 4.8.1 → 4.10.1; 4.10.1 still carries
+    # the ``Volkswagen/4.10.1-android/`` literal and the X-App-Version header.
     # android_package_name is the real manifest package com.volkswagen.weconnect
     # (4.8.1 androguard + the app's X-Android-Package-Name on the attestation
     # path). It was ``de.volkswagen.weconnect`` — a confusion with the
@@ -85,7 +87,7 @@ BRAND_VW_COMMERCIAL = BrandConfig(
     name="volkswagen_commercial",
     client_id="a24fba63-34b3-4d43-b181-942111e6bda8@apps_vw-dilab_com",
     redirect_uri="weconnect://authenticated",
-    user_agent="Volkswagen/4.8.1-android/14",
+    user_agent="Volkswagen/4.10.1-android/14",
     api_base="https://emea.bff.cariad.digital",
     scope="openid profile badge cars dealers vin",
     android_package_name="com.volkswagen.weconnect",
@@ -260,7 +262,9 @@ BRAND_VW_NA_MODEL = BrandConfig(
 BRAND_PORSCHE = BrandConfig(
     name="porsche",
     client_id="XhygisuebbrqQ80byOuU5VncxLIm8E6H",
-    redirect_uri="my-porsche-app://auth0/callback",
+    # #1337 (Nov 2026) — kept equal to auth/porsche.py's _REDIRECT_URI, which
+    # the login actually sends; the custom-scheme callback was removed.
+    redirect_uri="https://security.porsche.com/auth/en-GB/app/callback",
     user_agent="My Porsche/2.1.0 (iPhone; iOS 17.0; Scale/3.00)",
     api_base="https://api.ppa.porsche.com",
     scope="openid profile email offline_access mbb vin cars charging",
@@ -499,7 +503,10 @@ class VehicleData:
     # the Cariad-BFF nightly maintenance windows (see #190 for an
     # example backend-hiccup that flipped 17 fields to .error envelope).
     warning_active: bool | None = None
-    warning_count: int = 0
+    # 0 stays the default for the brands that never read warning lights, so
+    # their existing sensor is unchanged; a client that knows the count is
+    # unknown sets None (Škoda before its first warning-lights payload, #2241).
+    warning_count: int | None = 0
     warning_oil: bool | None = None
     warning_engine: bool | None = None
     warning_tyre: bool | None = None
@@ -2079,12 +2086,18 @@ class VehicleData:
     # five days older than every data point beside it, so it is no age at all;
     # 15 minutes is the portal's publish cadence and a different quantity), so
     # an EU-DA sensor can answer "when was THIS number actually measured"
-    # instead of only "when did we last poll". Only populated for EU-DA-sourced
-    # fields; the channel
-    # merge carries it from the owning source and drops it when a live channel
-    # supersedes the EU-DA value. Never merged generically (see _channel_merge
-    # ``_SKIP_FIELDS``).
+    # instead of only "when did we last poll". Populated for EU-DA-sourced
+    # fields and, from the body's ``carCapturedTimestamp``, for the vw.de status
+    # values (``_stamp_captured``); the channel merge carries it from the owning
+    # source, so an EU-DA stamp goes when a live channel supersedes the value.
+    # Never merged generically (see _channel_merge ``_SKIP_FIELDS``).
     field_captured_ts: dict[str, str] = field(default_factory=dict)
+    # #2096 — attributes whose stamp in ``field_captured_ts`` was BORROWED from a
+    # neighbouring capture entry of the export (order-dependent) rather than being
+    # the value's own. Display only: ``data_captured_at`` leaves such a stamp out;
+    # the stamp itself still feeds every other reader. Only ``battery_soc`` and
+    # ``odometer_km`` are listed. Same skip/carry handling as field_captured_ts.
+    field_captured_inherited: dict[str, bool] = field(default_factory=dict)
     # v4.7.11 — attribute names whose EU-DA source shipped several DISAGREEING
     # candidates under one capture time (a genuine tie the mode-resolver could
     # not settle, #1088). Value is a short human note ("2 candidates disagree:

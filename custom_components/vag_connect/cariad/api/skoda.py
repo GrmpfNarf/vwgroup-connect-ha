@@ -103,9 +103,10 @@ _KEY_NAME_ALLOWED = r"^[\w \-]+$"
 # The key-management route is only exercised by the MyŠkoda app (v8.16+); spoof the
 # real app User-Agent on these calls so a possible min-app-version gate is satisfied
 # (MySkoda/Android/{versionName}/{versionCode}, format verbatim from the 8.16 APK).
-# MyŠkoda 8.18.0 (vc 261012003) builds the same header the same way; the values
-# follow the current app so a min-app-version gate keeps being satisfied.
-_KEYGEN_USER_AGENT = "MySkoda/Android/8.18.0/261012003"
+# MyŠkoda 8.18.0 (vc 261012003) and 8.19.0 (vc 261106003, header interceptor
+# ``ni0``) build the same header the same way; the values follow the current app
+# so a min-app-version gate keeps being satisfied.
+_KEYGEN_USER_AGENT = "MySkoda/Android/8.19.0/261106003"
 # 1:1 with the app: the MyŠkoda "[bff-api-auth]" client attaches a full app-identity
 # header set on EVERY request (RE'd byte-for-byte from 8.16 br0/b.smali). The read
 # endpoints accept our token without it, but the key-management route (create/list/
@@ -113,9 +114,9 @@ _KEYGEN_USER_AGENT = "MySkoda/Android/8.18.0/261012003"
 # difference left after host/method/token/body were all confirmed identical. Every
 # value is client-generated (the installation-id is a locally-persisted UUID, not a
 # server-registered one; traceparent is random per request), so we reproduce them
-# exactly. Values from the current APK (8.18.0, vc 261012003; same header set).
-_KEYGEN_APP_VERSION_NAME = "8.18.0"
-_KEYGEN_APP_VERSION_CODE = "261012003"
+# exactly. Values from the current APK (8.19.0, vc 261106003; same header set).
+_KEYGEN_APP_VERSION_NAME = "8.19.0"
+_KEYGEN_APP_VERSION_CODE = "261106003"
 
 _COMBUSTION_ENGINE_TYPES = ("gasoline", "petrol", "diesel", "cng", "lpg")
 
@@ -124,6 +125,21 @@ _COMBUSTION_ENGINE_TYPES = ("gasoline", "petrol", "diesel", "cng", "lpg")
 # in the DEX string pool). Used to skip the battery-health read on a car whose
 # capability list is known and does not advertise it.
 _BATTERY_HEALTH_CAP: Final = "BATTERY_HEALTH_STATE"
+
+# #2241 — the warning-lights read. In the app (8.19.0) the health screen and
+# card key on VEHICLE_HEALTH_WARNINGS or VEHICLE_HEALTH_WARNINGS_WITH_WAKE_UP
+# and read it when they open, not on a timer; the MySkoda library reads it for
+# a car that lists VEHICLE_HEALTH_INSPECTION, and again only once its last
+# report is older than 6 hours ("avoids triggering battery protection"). A car
+# whose known list has none of the three is not asked. The 6 h are that
+# library's figure; here they count from each attempt, failed ones included,
+# which is stricter than counting from the last report.
+_WARNING_LIGHTS_CAPS: Final = frozenset({
+    "VEHICLE_HEALTH_INSPECTION",
+    "VEHICLE_HEALTH_WARNINGS",
+    "VEHICLE_HEALTH_WARNINGS_WITH_WAKE_UP",
+})
+_WARNING_LIGHTS_EVERY_S: Final = 6 * 3600
 
 
 def _api_key_listing_extras(body: dict[str, Any]) -> dict[str, Any]:
@@ -506,6 +522,10 @@ class SkodaClient(CariadBaseClient):
         # the client's lifetime so we stop re-asking a car that never serves it
         # (same cheap-to-relearn memo shape as ``_powertrain`` above).
         self._no_battery_health: set[str] = set()
+        # #2241 — per VIN: (monotonic time of the last warning-lights request,
+        # last payload that came back as a dict or None). In memory only, so
+        # the first poll after a restart asks again.
+        self._warning_lights_seen: dict[str, tuple[float, dict[str, Any] | None]] = {}
 
     def set_official_mode(self, mode: str) -> None:
         """Set the Škoda official-API source mode (CONF_SKODA_OFFICIAL_MODE)."""
@@ -1098,9 +1118,12 @@ class SkodaClient(CariadBaseClient):
         try:
             # We use the parent client's _request with explicit JSON
             # body. The auth Bearer header is injected by base.
+            # ``send_once=False`` (#2241): this POST only reads, so a 429, a
+            # 5xx or a broken connection keeps the repeats a GET has instead
+            # of being raised like a command.
             resp = await self._request(
                 "POST", url, json=body, headers=headers,
-                timeout=ClientTimeout(total=30),
+                timeout=ClientTimeout(total=30), send_once=False,
             )
         except Exception as err:  # noqa: BLE001
             # #2077 (@matroeh) — best-effort, but log WHY: a silent empty result
@@ -1501,6 +1524,82 @@ class SkodaClient(CariadBaseClient):
             return None
         return data
 
+    async def get_warning_lights(self, vin: str) -> dict[str, Any] | None:
+        """The warning-lights report, asked at most every 6 hours (#2241).
+
+        ``GET api/v1/vehicle-health-report/warning-lights/{vin}``, the source
+        of ``warning_active``, ``warning_count`` and the per-category flags.
+
+        In @driemeier's log this read answered 429 on all four tries at
+        start-up, and the account lockout that followed refused a flash a
+        minute later. It used to go out on every poll for every car.
+        Now, in line with the app and the MySkoda library (see
+        ``_WARNING_LIGHTS_CAPS``):
+
+        - a car whose capability list is known, not empty and has none of the
+          three ``VEHICLE_HEALTH_*`` ids is not asked; an unknown or empty list
+          still is (an empty one is more likely a list that did not parse);
+        - one request per car per ``_WARNING_LIGHTS_EVERY_S``, counted from
+          each attempt, so a refused read is not asked again on the next poll.
+          The slot is taken before the request, so an overlapping poll of the
+          same car does not ask a second time;
+        - it is sent once (``send_once=True``): a 429 without ``Retry-After``,
+          a 5xx or a broken connection is not repeated, and the 429 does not
+          pause the account. If the whole account were limited, the regular
+          reads of the same poll would get 429 as well and start the pause as
+          before. A 430 or a ``Retry-After`` on this read still start one, as
+          on any other;
+        - between requests, and after one that failed, the last payload that
+          came back is returned, so the warning sensors keep their value.
+          After a restart there is none until the first read succeeds.
+
+        An account lockout that is active, or that comes up while the read is
+        under way, does not count as an attempt: the read is asked again on the
+        first poll after it has ended.
+        """
+        if not hasattr(self, "_warning_lights_seen"):
+            self._warning_lights_seen = {}
+        advertised: set[str] | None = getattr(self, "_capability_ids", {}).get(vin)
+        if advertised and not (advertised & _WARNING_LIGHTS_CAPS):
+            _LOGGER.debug(
+                "Škoda warning-lights: %s advertises none of %s — skipping",
+                vin[-6:], sorted(_WARNING_LIGHTS_CAPS),
+            )
+            return None
+        seen = self._warning_lights_seen.get(vin)
+        payload = seen[1] if seen is not None else None
+        now = time.monotonic()
+        if seen is not None and now - seen[0] < _WARNING_LIGHTS_EVERY_S:
+            return payload
+        if self._rate_lockout_remaining() > 0:
+            return payload
+        self._warning_lights_seen[vin] = (now, payload)
+        try:
+            data = await self._get(
+                f"{_BASE}/api/v1/vehicle-health-report/warning-lights/{vin}",
+                send_once=True,
+            )
+        except Exception as err:  # noqa: BLE001 — optional read, never sinks the poll
+            if self._rate_lockout_remaining() > 0:
+                # The lockout came up while this read was under way (from
+                # another read, or a 430 / Retry-After on this one): give the
+                # slot back so the read is asked once the lockout has ended.
+                if seen is None:
+                    self._warning_lights_seen.pop(vin, None)
+                else:
+                    self._warning_lights_seen[vin] = seen
+                return payload
+            _LOGGER.debug(
+                "Škoda warning-lights read failed for %s: %s — asked again in 6 h",
+                vin[-6:],
+                f"HTTP {err.status}" if isinstance(err, APIError) else type(err).__name__,
+            )
+            return payload
+        if isinstance(data, dict):
+            payload = data
+            self._warning_lights_seen[vin] = (now, payload)
+        return payload
+
     async def get_status(self, vin: str) -> VehicleData:
         """Fetch full status from Škoda API."""
         # v2.12.6 — EU Data Act portal mode (read-only fallback). Route the
@@ -1563,9 +1662,9 @@ class SkodaClient(CariadBaseClient):
             # vehicleHealthWarnings block inside other responses; this
             # is the dedicated source that ships per-category +
             # per-defect data with priorities.
-            self._get(
-                f"{_BASE}/api/v1/vehicle-health-report/warning-lights/{vin}"
-            ),
+            # #2241 — capability-gated, at most every 6 h, sent once;
+            # see ``get_warning_lights``.
+            self.get_warning_lights(vin),
             # v2.11.0 (myskoda source-verified) - trip statistics
             # endpoint. Lifetime + avg consumption + travel time per
             # myskoda TripStatistics model.
@@ -2616,17 +2715,24 @@ class SkodaClient(CariadBaseClient):
         # when the car is healthy (empty `defects`), so a warning counts
         # only where its own `defects` list is non-empty. See
         # parse_skoda_warning_lights.
-        if isinstance(health_v1, dict):
-            warn = parse_skoda_warning_lights(health_v1.get("warningLights"))
-            if warn:
-                d.warning_active = warn["warning_active"]
-                d.warning_count = warn["warning_count"]
-                d.warning_engine = warn["warning_engine"]
-                d.warning_brakes = warn["warning_brakes"]
-                d.warning_tyre = warn["warning_tyre"]
-                d.warning_oil = warn["warning_oil"]
-                if "warning_messages" in warn:
-                    d.warning_messages = warn["warning_messages"]
+        warn = (
+            parse_skoda_warning_lights(health_v1.get("warningLights"))
+            if isinstance(health_v1, dict) else None
+        )
+        if not warn:
+            # #2241 — no warning-lights payload yet (the first read failed, or
+            # the car is not asked): the count is unknown, like
+            # ``warning_active``, not "0 warnings".
+            d.warning_count = None
+        else:
+            d.warning_active = warn["warning_active"]
+            d.warning_count = warn["warning_count"]
+            d.warning_engine = warn["warning_engine"]
+            d.warning_brakes = warn["warning_brakes"]
+            d.warning_tyre = warn["warning_tyre"]
+            d.warning_oil = warn["warning_oil"]
+            if "warning_messages" in warn:
+                d.warning_messages = warn["warning_messages"]
 
         if isinstance(driving_score, dict):
             # v2.11.0 (myskoda source-verified): the top-level `score`
