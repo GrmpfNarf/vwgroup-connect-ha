@@ -46,6 +46,10 @@ Versioning: [Semantic Versioning 2.0.0](https://semver.org/)
 
 ## [Unreleased]
 
+### Hinzugefügt / Added
+
+- **Companion (ADB), Volkswagen: new diagnostic binary sensor "Internet connection" mirrors the app's banner "Ihr Fahrzeug hat gerade keine Internetverbindung".** When the car cannot be reached, the VW app shows that banner at the bottom of the home screen. The integration now reads it from the overview it already reads, with no extra tap and no request to the car: the sensor is off while the banner is up and on when an overview read shows no banner. If no overview could be read (a failed walk, a pause because of the request limit), the state is unknown rather than on. The banner is matched on its own text field (`message_banner_text`) and its wording, so other messages in the same banner do not count. The German wording and the ids come from a tester's dump; the English wording ("no internet connection") is seeded and has not been seen. Translated into all 12 languages. Covered by unit tests on a dump reduced to the banner, including text of another banner and the same words under another id; not tried over a live poll of a car that goes offline. Reported by @GrmpfNarf.
+
 ## [5.7.0] - 2026-11-28 — "Sent once / Einmal gesendet"
 
 ### Hinzugefügt / Added

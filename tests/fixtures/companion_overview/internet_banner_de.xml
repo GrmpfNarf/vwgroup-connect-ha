@@ -1,0 +1,11 @@
+<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="com.volkswagen.weconnect" content-desc="" clickable="false" enabled="true" bounds="[0,0][720,1516]">
+    <node index="0" text="" resource-id="com.volkswagen.weconnect:id/banner_layout" class="android.view.ViewGroup" package="com.volkswagen.weconnect" content-desc="" clickable="false" enabled="true" bounds="[0,1405][720,1516]">
+      <node index="0" text="" resource-id="com.volkswagen.weconnect:id/message_banner" class="android.view.ViewGroup" package="com.volkswagen.weconnect" content-desc="" clickable="false" enabled="true" bounds="[0,1405][720,1516]">
+        <node index="0" text="Ihr Fahrzeug hat gerade keine Internetverbindung." resource-id="com.volkswagen.weconnect:id/message_banner_text" class="android.widget.TextView" package="com.volkswagen.weconnect" content-desc="" clickable="false" enabled="true" bounds="[35,1426][608,1495]" />
+        <node NAF="true" index="1" text="" resource-id="com.volkswagen.weconnect:id/message_banner_info_button" class="android.widget.ImageView" package="com.volkswagen.weconnect" content-desc="" clickable="true" enabled="true" bounds="[643,1439][685,1481]" />
+      </node>
+    </node>
+  </node>
+</hierarchy>

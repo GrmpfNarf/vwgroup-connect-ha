@@ -295,6 +295,23 @@ def find_rate_limit_banner(
     return None
 
 
+def find_offline_banner(nodes: list[UiNode], preset: BrandPreset) -> bool | None:
+    """Whether the overview shows the "vehicle has no internet connection" banner.
+
+    None when the preset has no banner wired. Otherwise True if the banner's text
+    node (``message_banner_text``) is on screen, False if it is not. Call it only
+    on a dump that is known to be the overview: on another screen a missing
+    banner says nothing.
+    """
+    if not preset.offline_banner_re:
+        return None
+    rx = re.compile(preset.offline_banner_re, re.I)
+    return any(
+        _rid_matches(n.resource_id, "message_banner_text") and rx.search(n.text or "")
+        for n in nodes
+    )
+
+
 def _unit_seconds(unit: str) -> int | None:
     u = unit.lower()
     if u.startswith(("sek", "sec")):

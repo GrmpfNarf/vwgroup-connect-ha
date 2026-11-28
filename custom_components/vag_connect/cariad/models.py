@@ -2035,6 +2035,11 @@ class VehicleData:
     # no sync line. Surfaced as a diagnostic so a stale car (working connector,
     # old backend data) is visible.
     companion_source_age_s: float | None = None
+    # Companion (ADB) channel only: False while the app's overview shows its
+    # "vehicle has no internet connection" banner, True when a read of the
+    # overview shows none. None when no overview was read, and on every other
+    # channel.
+    app_internet_connected: bool | None = None
     # Per-field app-screen read times (epoch seconds), including expired reads.
     companion_nav_read_at: dict[str, float] = field(default_factory=dict)
     # #968 — companion (ADB) channel only, and separate from ``last_seen_at``,

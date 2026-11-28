@@ -279,6 +279,10 @@ class BrandPreset:
     # freshness issue) apart from "our connector is unhealthy". Captures a number
     # and a unit. None = not wired for this brand.
     sync_age_re: str | None = None
+    # The overview banner that says the car has no internet connection (the app
+    # cannot reach it). Matched on the ``message_banner_text`` node only. None =
+    # not wired for this brand.
+    offline_banner_re: str | None = None
 
     @property
     def writable(self) -> bool:
@@ -323,6 +327,12 @@ _SYNC_AGE_RE = (
     r"(Sekunden?|Minuten?|Stunden?|Tage?n?|seconds?|minutes?|hours?|days?"
     r"|min|sek|std|h|d)"
 )
+
+
+# The overview's "vehicle has no internet connection" banner. German wording from a
+# live dump (resource ids ``message_banner`` > ``message_banner_text``, with an
+# info button); ⚠️ [Inference] the English wording is not from a capture.
+_OFFLINE_BANNER_RE = r"keine\s+Internetverbindung|no\s+internet\s+connection"
 
 
 # ── Volkswagen — the one brand verified in-house (Golf GTE, app 4.2.1) ───────
@@ -1100,6 +1110,7 @@ _VW = BrandPreset(
     # v2.26.0 (ckomma #22) — VW shows a "Synchronised … ago" line (#22 confirms
     # the wording exists); seeded German + English, number + unit.
     sync_age_re=_SYNC_AGE_RE,
+    offline_banner_re=_OFFLINE_BANNER_RE,
 )
 
 # Climate commands on the Air Conditioning sheet, grounded in the 4.3.2 APK and

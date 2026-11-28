@@ -30,6 +30,16 @@ class VagBinarySensorDescription(BinarySensorEntityDescription):
 
 
 BINARY_DESCRIPTIONS: tuple[VagBinarySensorDescription, ...] = (
+    # Companion (ADB) only: off while the app's overview shows its "vehicle has no
+    # internet connection" banner. Gated by _DATA_PRESENT_REQUIRED.
+    VagBinarySensorDescription(
+        key="app_internet_connected",
+        translation_key="app_internet_connected",
+        data_key="app_internet_connected",
+        device_class=BinarySensorDeviceClass.CONNECTIVITY,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        icon="mdi:web",
+    ),
     VagBinarySensorDescription(
         key="doors_locked",
         translation_key="doors_locked",
@@ -1208,6 +1218,8 @@ _SPAWN_WITHOUT_DATA: frozenset[str] = frozenset({"plug_connected"})
 
 # v1.11.0 — same phantom-entity-prevention pattern as sensor.py.
 _DATA_PRESENT_REQUIRED: frozenset[str] = frozenset({
+    # Companion (ADB) only: no cloud parser fills it.
+    "app_internet_connected",
     # Companion (ADB) only: the timer page's Repeat switch. No cloud parser fills it.
     "departure_timer_1_repeat",
     "departure_timer_2_repeat",
