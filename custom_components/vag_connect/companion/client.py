@@ -256,6 +256,7 @@ class CompanionClient:
         data.companion_writes_enabled = self._channel.writes_enabled
         data.companion_app_version = getattr(self._channel, "live_app_version", None)
         data.companion_source_age_s = self._channel.source_data_age_s
+        data.app_internet_connected = getattr(self._channel, "internet_connected", None)
         if "target_temperature" in fields:
             self.climate_targets.note_app_dial(fields["target_temperature"])
         self._last_data = data
