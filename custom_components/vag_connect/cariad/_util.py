@@ -14,6 +14,12 @@ from urllib.parse import urlsplit
 
 _LOGGER = logging.getLogger(__name__)
 
+# #2096 — an own SoC capture time later than the poll by more than this is no
+# evidence (a car clock that jumped ahead). Without the limit, one such time in
+# the cache would refuse every later reading until the real time passed it.
+# Shared by the EU Data Act parser and vehicle_cache.reconcile.
+SOC_TS_FUTURE_MARGIN_S = 10 * 60
+
 
 def host_in_domains(host: str | None, *domains: str) -> bool:
     """True iff ``host`` IS one of ``domains`` or a true subdomain of one.
@@ -972,3 +978,19 @@ def drop_odometer_sentinel(value: Any) -> Any:
     if num < 0 or num >= _ODOMETER_CEILING_KM:
         return None
     return value
+
+
+# #2054 / #2072 — odometer plausibility ceiling, shared by the ingest guard in
+# ``vehicle_cache`` and the live-over-batch odometer rule in ``_channel_merge``
+# (kept here so neither imports the other). Rationale at the guard in
+# ``vehicle_cache`` (_odometer_jump_note): BURST absorbs one short-interval
+# drive, RATE bounds a sustained gap, ABS is the catastrophic ceiling used by
+# the ingest guard only when no elapsed time can be established.
+ODOMETER_BURST_KM = 800.0
+ODOMETER_RATE_KM_PER_DAY = 1500.0
+ODOMETER_ABS_JUMP_KM = 50_000.0
+
+
+def odometer_jump_ceiling_km(elapsed_days: float) -> float:
+    """Largest odometer rise (km) that is plausible after *elapsed_days*."""
+    return ODOMETER_BURST_KM + ODOMETER_RATE_KM_PER_DAY * elapsed_days
