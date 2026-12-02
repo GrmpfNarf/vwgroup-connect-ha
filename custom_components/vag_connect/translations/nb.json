@@ -1898,6 +1898,9 @@
       }
     },
     "binary_sensor": {
+      "app_internet_connected": {
+        "name": "Internettforbindelse"
+      },
       "mbb_two_way_available": {
         "name": "MBB toveis tilgjengelig"
       },
