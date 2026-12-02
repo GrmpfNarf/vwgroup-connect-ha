@@ -73,6 +73,13 @@ from .cariad.models import VehicleData
 
 _LOGGER = logging.getLogger(__name__)
 
+# #2272 — the continuous feed's no-data bookkeeping on the EU Data Act portal
+# object (cariad/auth/_eu_data_act.py ``_note_no_data`` / ``_note_data_ok``).
+# A one-time export fetch must leave it as the feed left it.
+_PORTAL_FEED_STATE = (
+    "last_no_data_reason", "last_no_data_at", "no_data_count", "last_snapshot_at",
+)
+
 
 def _portal_scraper_session(client: Any, shared: Any) -> Any:
     """The session that holds this entry's portal cookies.
@@ -202,6 +209,11 @@ def _release_held(data: dict[str, Any], keys: list[str]) -> None:
         ) or None
 
 
+_SOC_FLAGS = frozenset(
+    {"battery_soc_from_hv", "battery_soc_ts_paired"}
+)
+
+
 def _gap_fill_from_export(
     current: dict[str, Any], hist: dict[str, Any]
 ) -> list[str]:
@@ -243,7 +255,7 @@ def _gap_fill_from_export(
     filled: list[str] = []
     released: list[str] = []
     for key, val in hist.items():
-        if val is None or key in _PROVENANCE_MAPS:
+        if val is None or key in _PROVENANCE_MAPS or key in _SOC_FLAGS:
             continue
         if key in held_owned:
             current[key] = val
@@ -252,6 +264,18 @@ def _gap_fill_from_export(
         elif current.get(key) is None:  # never clobber a live value
             current[key] = val
             filled.append(key)
+    # #2096 — the SoC flags describe the export's SoC: they go with it, and
+    # never next to a live SoC. They get no import mark, because reconcile
+    # carries them with the SoC itself. ``battery_soc_from_hv`` is sticky in
+    # reconcile (the car sends the HV pair), so an export can set it but
+    # never clear it.
+    if "battery_soc" in filled:
+        if hist.get("battery_soc_ts_paired") is True:
+            current["battery_soc_ts_paired"] = True
+        else:
+            current.pop("battery_soc_ts_paired", None)
+        if hist.get("battery_soc_from_hv") is True:
+            current["battery_soc_from_hv"] = True
     if released:
         _release_held(current, released)
     for name in _PROVENANCE_MAPS:
@@ -644,6 +668,36 @@ def _retry_5xx_snapshot(client: Any) -> dict[str, Any]:
     except Exception:  # noqa: BLE001
         return {}
     return out if isinstance(out, dict) else {}
+
+
+def _charge_ledger_snapshot(client: Any) -> dict[str, Any]:
+    """#2077 — the client's charged-energy counts for the vehicle cache, or
+    ``{}``. Same contract as ``_retry_5xx_snapshot``: a client without counts
+    or a failing export never stops the vehicle snapshot from being written.
+    """
+    export = getattr(client, "export_charge_ledger", None)
+    if not callable(export):
+        return {}
+    try:
+        out = export()
+    except Exception:  # noqa: BLE001
+        return {}
+    return out if isinstance(out, dict) else {}
+
+
+def _history_fields_for(client: Any, parsed: dict[str, Any]) -> dict[str, Any]:
+    """#2077 — the legacy charging-history fields this client may write.
+
+    The legacy history total is a sum over the last 50 sessions, the same window
+    problem as the statistics endpoint. A client that counts the charged energy
+    itself (``charging_total_kwh``) owns the total, so the history must not
+    write a second, different series into the same clamped field. Looked up
+    on the client's type, so a test double's auto-created attribute does not
+    count as a client that counts.
+    """
+    if callable(getattr(type(client), "charging_total_kwh", None)):
+        return {k: v for k, v in parsed.items() if k != "total_charged_energy_kwh"}
+    return parsed
 
 
 def _drop_anchor_advanced(
@@ -1050,6 +1104,94 @@ def _skoda_spec_extras(info: Any) -> dict[str, Any]:
     if kw is not None:
         out["engine_power"] = f"{kw:g} kW"
     return out
+
+
+def _audi_normal_path_live(coord: Any) -> bool:
+    """#2161 — True for an Audi entry with the Car-Net channel option on
+    whose PRIMARY client signs in with a strategy that can send commands today.
+
+    Read from the runtime token strategy of the primary client, never from the
+    stored ``dag_initial_tokens`` block: that block survives a reauth with
+    email and password and a runtime drop to the EU Data Act portal (#1879).
+    Only strings are compared. An unknown strategy (no tokens, e.g. while
+    arming after a primary auth failure) answers False, which keeps the
+    channel mode exactly as before."""
+    try:
+        data = coord.entry.data
+        if not data.get(CONF_MBB_COMMAND_CHANNEL):
+            return False
+        brand = str(data.get(CONF_BRAND, "")).lower()
+    except Exception:  # noqa: BLE001
+        return False
+    if brand != "audi":
+        return False
+    client = getattr(coord, "_cariad_client", None)
+    strategy = getattr(getattr(client, "_tokens", None), "strategy", "")
+    if not isinstance(strategy, str) or strategy not in ("device_grant", "auth0"):
+        return False
+    # device_grant is retired for Audi (#1364): only count what is live.
+    from .cariad.auth._device_grant import qr_signin_live  # noqa: PLC0415
+
+    return qr_signin_live(brand, strategy)
+
+
+def _normal_path_first(coord: Any, vin: str, command_id: str) -> bool:
+    """#2161 — send this command through the normal path before Car-Net?
+
+    True only on an Audi entry whose normal path can send commands today
+    (``_audi_normal_path_live``), with the Car-Net channel armed, and where
+    the normal path positively offers THIS command: the same quirk table and
+    BFF capability check the entity gate uses, answering True. Not offered or
+    unknown -> False: Car-Net first, exactly as before. Any error in the
+    decision itself also gives False, so it can never stop a command."""
+    try:
+        return _normal_path_first_checked(coord, vin, command_id)
+    except Exception:  # noqa: BLE001 - the routing hint must not block a command
+        _LOGGER.debug("#2161: normal-path check failed, Car-Net stays first", exc_info=True)
+        return False
+
+
+def _normal_path_first_checked(coord: Any, vin: str, command_id: str) -> bool:
+    if not _audi_normal_path_live(coord):
+        return False
+    client = getattr(coord, "_cariad_client", None)
+    if getattr(client, "_mbb_command", None) is None:
+        return False
+    from .cariad._my_quirks import is_command_suppressed  # noqa: PLC0415
+
+    vehicle = (getattr(coord, "vehicles", None) or {}).get(vin) or {}
+    if is_command_suppressed(
+        "audi", vehicle.get("model"), vehicle.get("model_year"), command_id
+    ):
+        return False
+    return _bff_command_capability(coord, vin, "audi", command_id) is True
+
+
+def _bff_command_capability(
+    coord: Any, vin: str, brand: str, command_id: str
+) -> bool | None:
+    """The CARIAD-BFF capability gate of one command (tri-state).
+
+    The tail of ``command_capability_supported``, kept apart so the #2161
+    routing asks exactly the question the entity gate asks."""
+    from .cariad._capabilities import cap_id_for  # noqa: PLC0415
+
+    cap_id = cap_id_for(brand, command_id)
+    if cap_id is None:
+        # No mapping registered → don't filter (Phase 2 fallback)
+        return None
+    if isinstance(cap_id, tuple):
+        # Platform-variant ids (e.g. CHARGING / CHARGING_MEB): supported if
+        # the car advertises ANY. True wins; all-unknown stays None (don't
+        # hide); only an all-explicitly-absent set gates the control off.
+        results = [coord.vehicle_supports_capability(vin, c) for c in cap_id]
+        if any(r is True for r in results):
+            return True
+        if all(r is None for r in results):
+            return None
+        return False
+    single: bool | None = coord.vehicle_supports_capability(vin, cap_id)
+    return single
 
 
 def _mbb_command_capability(
@@ -1851,6 +1993,71 @@ def _clear_carried_marker(vehicle: dict[str, Any], key: str) -> None:
         vehicle.pop("field_carried_since", None)
 
 
+def _portal_fallback_unconfirmed(coordinator: Any, active_strategy: str) -> bool:
+    """#1879 - True when the portal is only a FALLBACK for this entry and
+    the owner has not yet allowed a standing data request.
+
+    A portal entry (``entry_created_as_portal``) is never held; neither is an
+    entry whose owner added the portal as a read channel themselves
+    (``CONF_SUPPLEMENTARY_EU_PORTAL``) - both chose the portal.
+    """
+    from .const import (  # noqa: PLC0415
+        CONF_PORTAL_FALLBACK_NOTICE,
+        CONF_SUPPLEMENTARY_EU_PORTAL,
+        PORTAL_FALLBACK_CONFIRMED,
+        entry_created_as_portal,
+    )
+
+    data = coordinator.entry.data
+    if active_strategy != "data_act_portal":
+        return False
+    if entry_created_as_portal(data) or data.get(CONF_SUPPLEMENTARY_EU_PORTAL):
+        return False
+    return bool(data.get(CONF_PORTAL_FALLBACK_NOTICE) != PORTAL_FALLBACK_CONFIRMED)
+
+
+def _note_portal_fallback(coordinator: Any) -> None:
+    """#1879 (c) - the first time an entry that was NOT created as a portal
+    entry is served by the portal, raise ONE repair that says so and carries
+    the confirmation for the standing data request. "Once" is persisted in
+    ``entry.data`` (``CONF_PORTAL_FALLBACK_NOTICE``), so later polls and
+    restarts stay quiet; the issue itself is persistent, so it is still there
+    after a restart until the owner acts on it. Fail-soft: a notice must
+    never break a poll."""
+    try:
+        from .const import (  # noqa: PLC0415
+            CONF_PORTAL_FALLBACK_NOTICE,
+            PORTAL_FALLBACK_RAISED,
+        )
+
+        tokens = getattr(getattr(coordinator, "_cariad_client", None), "_tokens", None)
+        strategy = getattr(tokens, "strategy", "") if tokens else ""
+        if not _portal_fallback_unconfirmed(coordinator, strategy):
+            return
+        if coordinator.entry.data.get(CONF_PORTAL_FALLBACK_NOTICE):
+            return  # already raised (or confirmed): once per entry
+        # Persist FIRST: if the write failed we would rather stay silent than
+        # repeat the card on every poll.
+        _self_update_entry(
+            coordinator,
+            data={
+                **coordinator.entry.data,
+                CONF_PORTAL_FALLBACK_NOTICE: PORTAL_FALLBACK_RAISED,
+            },
+        )
+        from .repairs import raise_issue_portal_fallback  # noqa: PLC0415
+
+        raise_issue_portal_fallback(
+            coordinator.hass,
+            coordinator.entry.entry_id,
+            coordinator.entry.data.get(CONF_BRAND, ""),
+        )
+    except Exception as exc:  # noqa: BLE001
+        _LOGGER.debug(
+            "Portal fallback notice skipped (%s)", type(exc).__name__,
+        )
+
+
 class VagConnectCoordinator(DataUpdateCoordinator):
     """Coordinates vehicle data via own CARIAD API client (direct async polling).
 
@@ -2406,6 +2613,20 @@ class VagConnectCoordinator(DataUpdateCoordinator):
                     "for %s — it belongs to a different account than this "
                     "re-authenticated entry (#1878).", brand,
                 )
+        # #2077 — the charged-energy count belongs to the account like the
+        # vehicle snapshot, so it is restored under the same identity check.
+        if _identity_ok and isinstance(cached, dict):
+            _restore_ledger = getattr(
+                self._cariad_client, "restore_charge_ledger", None
+            )
+            if callable(_restore_ledger):
+                try:
+                    _restore_ledger(cached.get("charge_ledger"))
+                except Exception:  # noqa: BLE001
+                    pass
+            _saved_ledger = cached.get("charge_ledger")
+            if isinstance(_saved_ledger, dict) and _saved_ledger:
+                self._charge_ledger_last = _saved_ledger
         if _identity_ok and cached and isinstance(cached.get("vehicles"), dict):
             _restored_vins: list[str] = []
             with self._vehicles_lock:
@@ -3406,6 +3627,10 @@ class VagConnectCoordinator(DataUpdateCoordinator):
         if not force and getattr(self, "primary_refusal_reason", None):
             return
 
+        # #1879 — tell the owner of a native entry that the portal took over
+        # (once), before any gate below can return.
+        _note_portal_fallback(self)
+
         # v2.17.1 — default ON. The integration is useless in portal mode
         # without an active Custom Data Request, and the other community
         # EU-Data-Act readers simply refuse to install without one — so a user
@@ -3449,6 +3674,20 @@ class VagConnectCoordinator(DataUpdateCoordinator):
             _LOGGER.debug(
                 "Data Act kickoff: skipped (strategy %r, no supplementary "
                 "portal)", active_strategy,
+            )
+            return
+
+        # #1879 (b) — an entry NOT created as a portal entry that the strategy
+        # chain dropped onto the portal may READ there, but must not file a
+        # standing Custom Data Request until the owner confirms it in the repair
+        # (state "confirmed" in entry.data). The auto-kickoff option cannot stand
+        # in for that consent: the options dialog renders it default-ON, so a
+        # plain save would set it. The manual button (force) is explicit intent.
+        if not force and _portal_fallback_unconfirmed(self, active_strategy):
+            _LOGGER.debug(
+                "Data Act kickoff: skipped - this entry was not created as a "
+                "portal entry and the owner has not confirmed a standing "
+                "request (see the repair notice)",
             )
             return
 
@@ -3548,7 +3787,8 @@ class VagConnectCoordinator(DataUpdateCoordinator):
                 # portal refuses for an account-state reason (e.g. 400-0011,
                 # "primary user relation is missing tag EUDA_SCOPED") was re-POSTed
                 # on every setup/reload and every 6 h runtime retry — two requests
-                # per pass, since both durations are tried. A refusal like that
+                # per pass, since both durations are tried (up to four since
+                # #2178 adds a cluster set before the default one). A refusal like that
                 # cannot be fixed by asking again, so wait out the same window; the
                 # manual button (force=True) still bypasses it, which is the lever
                 # for a user who has just fixed something on VW's side.
@@ -3741,7 +3981,19 @@ class VagConnectCoordinator(DataUpdateCoordinator):
                 translation_domain=DOMAIN,
                 translation_key="historical_portal_not_ready",
             )
-        historical = await portal.get_vehicle_data(vin, request_type="all")
+        # #2272 (@peetervalk) — the export is fetched through the same portal
+        # object as the continuous feed, and a "not ready yet" answer went into
+        # the feed's no-data state: the "no vehicle data yet" repair came up
+        # with every 30-minute export retry and the next feed poll cleared it,
+        # and the no-data poll sensors counted the retries. Keep the export's
+        # outcome out of that state; its own reason is read before restoring.
+        saved = {a: getattr(portal, a) for a in _PORTAL_FEED_STATE if hasattr(portal, a)}
+        try:
+            historical = await portal.get_vehicle_data(vin, request_type="all")
+            export_reason = getattr(portal, "last_no_data_reason", "") or "unknown"
+        finally:
+            for attr, value in saved.items():
+                setattr(portal, attr, value)
         if getattr(historical, "no_data", True):
             # v2.24.2 — say which of the failure modes this was. This service
             # returned a bare False for several completely different outcomes
@@ -3751,7 +4003,7 @@ class VagConnectCoordinator(DataUpdateCoordinator):
             # connector already recorded the discriminator, we just never
             # showed it. Relevant right now because the people most likely to
             # run this are the ones recovering from the restart data loss.
-            reason = getattr(portal, "last_no_data_reason", "") or "unknown"
+            reason = export_reason
             _LOGGER.warning(
                 "EU Data Act: the one-time historical export for %s returned no "
                 "data (%s), so nothing was imported. If this says no_request, "
@@ -5422,6 +5674,15 @@ class VagConnectCoordinator(DataUpdateCoordinator):
         never sink the poll, and command routing is never touched."""
         from .cariad._channel_merge import annotate_provenance  # noqa: PLC0415
 
+        # #2284 — a snapshot the Škoda official failover served after a failed
+        # primary read keeps that channel's name. Labelled as the primary, its
+        # values were booked to the channel that had just failed, and
+        # _merge_official_live asked the official API a second time this poll.
+        origin = (
+            "skoda_official"
+            if getattr(primary, "source_channel", None) == "skoda_official"
+            else self._primary_channel_name()
+        )
         client = self._cariad_client
         readers = getattr(client, "supplementary_readers", None)
         suppliers = list(readers(vin)) if readers is not None else []
@@ -5450,11 +5711,11 @@ class VagConnectCoordinator(DataUpdateCoordinator):
             # still has an origin. Record it so a single-channel car can name
             # its source like everyone else; nothing else about the snapshot is
             # touched.
-            return annotate_provenance(self._primary_channel_name(), primary)
+            return annotate_provenance(origin, primary)
         from .cariad._channel_merge import gather_and_merge  # noqa: PLC0415
         try:
             merged = await gather_and_merge(
-                self._primary_channel_name(), primary, suppliers,
+                origin, primary, suppliers,
                 preferred=self._read_priority_channel(vin),
                 # #1827 — hand the client's probe sink along so a supplementary
                 # channel dropping out shows up in the diagnostics instead of
@@ -5476,7 +5737,7 @@ class VagConnectCoordinator(DataUpdateCoordinator):
                     pass
             # Still attribute what we did get — losing provenance exactly when
             # a channel misbehaves is when it's most worth having.
-            return annotate_provenance(self._primary_channel_name(), primary)
+            return annotate_provenance(origin, primary)
         # v4.7.10 (#465, toglo) — when every supplier failed or returned nothing,
         # gather_and_merge hands back the bare primary with no provenance, and the
         # rare all-default merge leaves source_channel None too. A healthy cycle
@@ -5485,7 +5746,7 @@ class VagConnectCoordinator(DataUpdateCoordinator):
         # sensor between polls. Attribute it to the primary channel like every
         # other single-channel reading.
         if getattr(merged, "source_channel", None) is None:
-            merged = annotate_provenance(self._primary_channel_name(), merged)
+            merged = annotate_provenance(origin, merged)
         if getattr(primary, "no_data", False) and merged is not primary:
             # The primary brought nothing and the held source is the only one
             # that did. A dongle reading is not a contact with the car, so it
@@ -5655,26 +5916,57 @@ class VagConnectCoordinator(DataUpdateCoordinator):
                     "hard-failure supplementary revive failed for %s: %s",
                     mask_vin(vin), type(err).__name__,
                 )
-        # 2) Škoda OFFICIAL public API — a FAILOVER-ONLY source (rate-limited to
-        # 20 req/hour/key, so never read on a healthy cycle; only here, on a hard
-        # primary failure). Brand-isolated: the method exists only on the Škoda
-        # client, so getattr → None for every other brand.
+        # 2) Škoda OFFICIAL public API, the last resort.
+        return await self._revive_from_official(vin)
+
+    async def _revive_from_official(self, vin: str) -> "VehicleData | None":
+        """Read the Škoda official public API when the primary read failed (an
+        error) or brought no data, and no supplementary channel had the car.
+
+        Rate-limited to 20 req/hour/key, so it is read here only after the
+        primary failed, plus on a healthy cycle in the merge modes
+        (``_merge_official_live``). Brand-isolated: the method exists only on the
+        Škoda client, so getattr → None for every other brand. Not in
+        ``mysmob_only``, and not in ``official_only``, where ``get_status``
+        already asked the official API first in the same poll.
+
+        #2284 (@EosReborn) — the no-data case is new. When the mysmob login
+        fails and the entry falls back to the EU Data Act portal, a portal
+        without a data request answers every poll with no data. That is not an
+        error, so the official key the entry still holds was never read and the
+        car froze for days while the key itself worked.
+
+        The snapshot is tagged ``skoda_official``: the fields come from that
+        channel, and the connectivity status counts them under its name.
+        """
+        client = self._cariad_client
         official = getattr(client, "official_failover_read", None)
-        if official is not None and self._skoda_official_mode() != "mysmob_only":
-            try:
-                off_data: VehicleData | None = await official(vin)
-                if off_data is not None:
-                    _LOGGER.info(
-                        "VW Group Connect: %s — primary read failed, served from "
-                        "the official Škoda API (failover).", mask_vin(vin),
-                    )
-                    return off_data
-            except Exception as err:  # noqa: BLE001
-                _LOGGER.debug(
-                    "official-API failover read failed for %s: %s",
-                    mask_vin(vin), type(err).__name__,
-                )
-        return None
+        # Not in "official_only" either: there get_status already asked the
+        # official API first in this poll, and a second request seconds later
+        # (after a rejected key, say) only spends the budget again.
+        if official is None or self._skoda_official_mode() in (
+            "mysmob_only", "official_only",
+        ):
+            return None
+        try:
+            off_data: VehicleData | None = await official(vin)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug(
+                "official-API failover read failed for %s: %s",
+                mask_vin(vin), type(err).__name__,
+            )
+            return None
+        if off_data is None:
+            return None
+        from .cariad._channel_merge import annotate_provenance  # noqa: PLC0415
+
+        off_data = annotate_provenance("skoda_official", off_data)
+        off_data.no_data = False
+        _LOGGER.info(
+            "VW Group Connect: %s — primary read failed or brought no data, "
+            "served from the official Škoda API (failover).", mask_vin(vin),
+        )
+        return off_data
 
     async def _merge_official_live(
         self, vin: str, enriched: dict[str, Any]
@@ -5699,6 +5991,11 @@ class VagConnectCoordinator(DataUpdateCoordinator):
         client = self._cariad_client
         read = getattr(client, "official_live_read", None)
         if read is None:
+            return
+        # #2284 — a payload the official failover served this poll (alone, or
+        # merged with a supplementary channel) needs no second request against
+        # the 20/hour budget.
+        if "skoda_official" in str(enriched.get("source_channel") or "").split("+"):
             return
         try:
             off = await read(vin)
@@ -6147,6 +6444,9 @@ class VagConnectCoordinator(DataUpdateCoordinator):
                         # toggle + portal-strategy gate inside the helper.
                         if getattr(result, "no_data", False):
                             await self._maybe_runtime_data_act_kickoff()
+                        # #1879 - the portal may take over mid-run (CUPRA/SEAT
+                        # runtime fallback); persisted check, cheap, once.
+                        _note_portal_fallback(self)
                         # v2.15.0a10 (#481-residue) — a no-data poll (e.g. EU
                         # Data Act portal timeout/outage) returns a bare
                         # VehicleData carrying only the VIN. If we already hold
@@ -6176,7 +6476,7 @@ class VagConnectCoordinator(DataUpdateCoordinator):
                             # unchanged.
                             revived = await self._revive_from_supplementary(
                                 vin, result
-                            )
+                            ) or await self._revive_from_official(vin)  # #2284
                             if revived is not None:
                                 result = revived
                             else:
@@ -7129,7 +7429,7 @@ class VagConnectCoordinator(DataUpdateCoordinator):
         The same figure ``_enrich`` uses, lifted out so the verdict can be
         re-decided without re-running the enrichment.
 
-        #2209 - the floor is the option ``stale_threshold_hours`` (default 72,
+        #2209 - the floor is the option ``stale_threshold_hours`` (default 24 since #1917,
         1 to 168); eight scan intervals still apply on top of it. The Repair
         does not use this figure alone, see ``_enrich``.
         """
@@ -7724,7 +8024,6 @@ class VagConnectCoordinator(DataUpdateCoordinator):
         check so platforms hide the entity even on accounts where
         the backend lies about capability.
         """
-        from .cariad._capabilities import cap_id_for  # noqa: PLC0415
         from .cariad._my_quirks import is_command_suppressed  # noqa: PLC0415
 
         brand = ""
@@ -7755,23 +8054,42 @@ class VagConnectCoordinator(DataUpdateCoordinator):
         # fall through to the CARIAD-BFF capability gate below unchanged.
         mbb_gate = _mbb_command_capability(self, vin, command_id)
         if mbb_gate is not None:
-            return mbb_gate
-
-        cap_id = cap_id_for(brand, command_id)
-        if cap_id is None:
-            # No mapping registered → don't filter (Phase 2 fallback)
-            return None
-        if isinstance(cap_id, tuple):
-            # Platform-variant ids (e.g. CHARGING / CHARGING_MEB): supported if
-            # the car advertises ANY. True wins; all-unknown stays None (don't
-            # hide); only an all-explicitly-absent set gates the control off.
-            results = [self.vehicle_supports_capability(vin, c) for c in cap_id]
-            if any(r is True for r in results):
+            # #2161 — on an Audi entry whose normal path can send commands, a
+            # command is shown when EITHER path offers it: the Car-Net list may
+            # hide a command the normal path offers (e.g. BFF-only ones).
+            if (
+                mbb_gate is False
+                and _audi_normal_path_live(self)
+                and _bff_command_capability(self, vin, brand, command_id) is True
+            ):
                 return True
-            if all(r is None for r in results):
-                return None
+            return mbb_gate
+        return _bff_command_capability(self, vin, brand, command_id)
+
+    def window_heating_rests_on_climatisation(self, vin: str) -> bool:
+        """#2268 — True when the only sign of window heating is climatisation.
+
+        The Volkswagen and Audi capability list has no window heating id of
+        its own; the switch is offered on ``climatisation``. This is True when
+        that list confirms ``climatisation``, does not list ``windowHeating``,
+        and the entry has no Car-Net command channel (its service list decides
+        there, also while it is missing, and its cars may report no state at
+        all). The switch then needs a reported window heating state as well.
+        """
+        from .cariad._capabilities import cap_id_for  # noqa: PLC0415
+
+        try:
+            brand = str(self.entry.data.get(CONF_BRAND, "")).lower()
+        except Exception:  # noqa: BLE001
             return False
-        return self.vehicle_supports_capability(vin, cap_id)
+        cap_id = cap_id_for(brand, "command_start_window_heating")
+        if not isinstance(cap_id, tuple) or "climatisation" not in cap_id:
+            return False
+        if _mbb_command_channel_client(self) is not None:
+            return False
+        if self.vehicle_supports_capability(vin, "windowHeating") is True:
+            return False
+        return self.vehicle_supports_capability(vin, "climatisation") is True
 
     # v2.8.0 quick win E — declared vs observed capability snapshot.
     #
@@ -8199,10 +8517,11 @@ class VagConnectCoordinator(DataUpdateCoordinator):
         parsed = _parse_charging_history(resp)
         if not parsed:
             return  # empty → keep stale cache
+        fields = _history_fields_for(client, parsed)
         with self._vehicles_lock:
             v = self.vehicles.get(vin)
             if isinstance(v, dict):
-                v.update(parsed)
+                v.update(fields)
         self._charging_history_fetched_at[vin] = datetime.now(tz=timezone.utc)
         _LOGGER.debug(
             "Charging-history updated for %s: total %.2f kWh, last session %s",
@@ -9238,6 +9557,20 @@ class VagConnectCoordinator(DataUpdateCoordinator):
                 # derived here, channel-agnostically, for every brand, so the
                 # sensor was unknown on EVERY portal-fed car of every brand.
                 data["vehicle_state"] = "PARKED"
+            elif data.get("parking_brake_engaged") is True:
+                # #2076 (@EcksteinU, ID.3 on the EU Data Act portal) — the
+                # maintainer's decision of 2026-12-01, which relaxes the #1415
+                # "only clear evidence" rule for exactly this one signal: with
+                # no other evidence (online unknown, no driving/charging
+                # reading above), an engaged parking brake reads as PARKED.
+                # Every branch above keeps priority, and a released or unknown
+                # brake still leaves the state unknown. This is an inference
+                # from the brake, not a state the car sent, so it is recorded
+                # in field_sources. is_driving is left alone.
+                data["vehicle_state"] = "PARKED"
+                _fs_vs = data.get("field_sources")
+                if isinstance(_fs_vs, dict):
+                    _fs_vs["vehicle_state"] = "derived:parking_brake_engaged"
             # else: nothing affirmative either way → leave unset (unknown)
 
         # Derive is_driving from vehicle_state if client didn't set it
@@ -9406,6 +9739,20 @@ class VagConnectCoordinator(DataUpdateCoordinator):
             if seen is not None:
                 restore(seen)
 
+    def _charge_ledger_for_cache(self) -> dict[str, Any]:
+        """#2077 — the counts to save, or the last ones saved.
+
+        The save runs 30 s after it is scheduled. If the client is gone by then
+        (shutdown, reload), an empty export must not overwrite the stored count,
+        or the next start would count the statistics window again.
+        """
+        out = _charge_ledger_snapshot(getattr(self, "_cariad_client", None))
+        if out:
+            self._charge_ledger_last = out
+            return out
+        last = getattr(self, "_charge_ledger_last", None)
+        return last if isinstance(last, dict) else {}
+
     def _save_vehicle_cache(self) -> None:
         """Persist the last-known-good vehicle snapshot (debounced 30s).
 
@@ -9443,6 +9790,10 @@ class VagConnectCoordinator(DataUpdateCoordinator):
                 "retry_5xx": _retry_5xx_snapshot(
                     getattr(self, "_cariad_client", None)
                 ),
+                # #2077 — the Škoda charged-energy count per car (a total and
+                # the session keys already in it), so a restart does not count
+                # the statistics window a second time.
+                "charge_ledger": self._charge_ledger_for_cache(),
                 # #1878 — fingerprint of the account this snapshot belongs to, so
                 # a reauth onto a DIFFERENT account (same entry id) discards it
                 # rather than resurrecting the old account's SoC / position.
@@ -9533,7 +9884,7 @@ class VagConnectCoordinator(DataUpdateCoordinator):
                         await self._maybe_runtime_data_act_kickoff()
                         revived = await self._revive_from_supplementary(
                             vin, result
-                        )
+                        ) or await self._revive_from_official(vin)  # #2284
                         if revived is None:
                             self._drop_stale_held_in_place(vin)
                             # #2209 — as in the poll loop: the portal's outcome
@@ -11382,9 +11733,19 @@ class VagConnectCoordinator(DataUpdateCoordinator):
         stays readable. Same try/except as v1.9.1 + Phase 2 + v1.10.1
         parse-guard pipeline.
         """
+        # #2161 — decided once per command, before it is sent.
+        normal_first = _normal_path_first(self, vin, method)
         try:
             fn = getattr(self._cariad_client, method)
-            await fn(vin, **kwargs)
+            if normal_first:
+                from .cariad.api.vw_eu import (  # noqa: PLC0415
+                    normal_command_path_first,
+                )
+
+                with normal_command_path_first():
+                    await fn(vin, **kwargs)
+            else:
+                await fn(vin, **kwargs)
             # b7 (grounded audit P1-1 / P2-twin) — the post-command refresh moved to
             # the caller (_cariad_cmd), OUTSIDE this try and the command lock, so a
             # refresh/portal error is no longer misclassified as a command failure
@@ -11451,7 +11812,11 @@ class VagConnectCoordinator(DataUpdateCoordinator):
             # and the car is MBB-eligible (both settled at arm time). MBB success
             # ends here; MBB failure falls through and surfaces the ORIGINAL BFF
             # error, never the fallback's.
-            fb = self._mbb_command_fallback(method, err)
+            fb = (
+                self._mbb_normal_first_fallback(method, err)
+                if normal_first
+                else self._mbb_command_fallback(method, err)
+            )
             if fb is not None:
                 try:
                     await getattr(fb, method)(vin, **kwargs)
@@ -11693,6 +12058,45 @@ class VagConnectCoordinator(DataUpdateCoordinator):
         client = getattr(self, "_cariad_client", None)
         getter = getattr(client, "mbb_fallback_connector", None)
         fb = getter() if callable(getter) else None
+        if fb is None:
+            return None
+        return fb if callable(getattr(fb, method, None)) else None
+
+    def _mbb_normal_first_fallback(self, method: str, err: Exception) -> Any | None:
+        """#2161 — the Car-Net connector to retry on, for a command that went
+        through the normal path FIRST on an Audi entry (``_normal_path_first``).
+
+        The channel connector itself is the fallback there. Same trigger as
+        ``_mbb_command_fallback`` and nothing wider: an ``APIError`` 401/403 from
+        the normal path. A timeout, a 5xx, a 404, a 429, a ``VehicleCommandError``
+        or our own ``HomeAssistantError`` return None, because the outcome may be
+        unknown and a second send could actuate twice.
+
+        Two refinements over that trigger (second review, 2026-12-01): a 403
+        that says the S-PIN was wrong is NOT retried, because a second wrong
+        attempt counts toward the S-PIN lockout; and an ``AuthenticationError``
+        (the normal path's 401 whose token refresh failed) IS retried, because
+        the request was refused before it was processed and Car-Net, the old
+        first path, can still send it."""
+        from .cariad.exceptions import (  # noqa: PLC0415
+            APIError,
+            AuthenticationError,
+            classify_command_failure,
+        )
+        if isinstance(err, HomeAssistantError):
+            return None
+        if isinstance(err, AuthenticationError):
+            pass
+        elif not isinstance(err, APIError):
+            return None
+        elif getattr(err, "status", None) not in (401, 403):
+            return None
+        elif classify_command_failure(err) in (
+            CommandFailureReason.SPIN_REQUIRED,
+            CommandFailureReason.MISSING_CAPABILITY,
+        ):
+            return None
+        fb = getattr(getattr(self, "_cariad_client", None), "_mbb_command", None)
         if fb is None:
             return None
         return fb if callable(getattr(fb, method, None)) else None

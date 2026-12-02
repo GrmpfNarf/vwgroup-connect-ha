@@ -278,6 +278,41 @@ CONF_CLIENT_ID_OVERRIDE       = "client_id_override"
 # The resolved per-VIN Identifier is persisted under CONF_DATA_ACT_IDENTIFIERS.
 CONF_EU_DATA_ACT_AUTO_KICKOFF = "eu_data_act_auto_kickoff"
 
+# #1879 — an entry that was NOT created as an EU Data Act portal entry can still
+# end up on the portal: the strategy chain ends there as a last-resort read
+# fallback. Reads stay allowed, but the standing Custom Data Request is only
+# filed once the owner confirms it. This key records the owner-visible state per
+# entry: "raised" = the repair notice was shown (once), "confirmed" = the owner
+# allowed the standing request. Lives in entry.data, never in the options form,
+# so saving the options dialog cannot flip it (the auto-kickoff toggle renders
+# default-ON there and would otherwise count as consent).
+CONF_PORTAL_FALLBACK_NOTICE   = "portal_fallback_notice"
+PORTAL_FALLBACK_RAISED        = "raised"
+PORTAL_FALLBACK_CONFIRMED     = "confirmed"
+
+# Token strategies the config flow writes to ``dag_initial_tokens`` for the
+# browser / sign-in-code / myAudi (Auth0) / durable-MBB sign-ins. An entry that
+# carries one of these was created on a native sign-in, not on the portal.
+NATIVE_SIGNIN_STRATEGIES = ("device_grant", "auth0", "mbb")
+
+
+def entry_created_as_portal(data: object) -> bool:
+    """True unless the entry was created through a native sign-in (#1879).
+
+    "Native" means the config flow stored a ``dag_initial_tokens`` block whose
+    strategy is one of ``NATIVE_SIGNIN_STRATEGIES``. Everything else - the
+    email + password "Portal" menu item, and every entry from before this
+    check - counts as a portal entry, so it keeps auto-provisioning exactly as
+    before. The block is written at creation (and by a code / browser reauth)
+    and dropped by a credentials reauth, which is the owner choosing the portal.
+    """
+    get = getattr(data, "get", None)
+    if not callable(get):
+        return True
+    block = get("dag_initial_tokens")
+    strategy = block.get("strategy") if isinstance(block, dict) else None
+    return strategy not in NATIVE_SIGNIN_STRATEGIES
+
 # Stage-1 one-time historical-export lifecycle. The portal accepts AT MOST ONE
 # custom request per VIN at a time, so a one-time export would BLOCK the
 # The portal gives the one-time request no terminal state (it can silently
@@ -385,7 +420,8 @@ CONF_SKODA_OFFICIAL_KEYS         = "skoda_official_keys"
 # official manufacturer API interacts with the primary "mysmob" channel:
 #   auto            → read both every poll, official's readings win (default)
 #   prefer_official → same active merge; official is the authoritative source
-#   failover        → mysmob only; official steps in solely on a hard failure
+#   failover        → mysmob only; official steps in solely when the primary read
+#                     fails or brings no data (#2284)
 #   official_only   → only the official API (mysmob off), per-VIN degrade to mysmob
 #                     for any car without a valid official key
 #   mysmob_only     → only the mysmob channel (official off entirely, no minting)
@@ -522,7 +558,10 @@ MIN_SCAN_INTERVAL     = 5    # minutes (was 3 — quota protection)
 # #2209 - how old the car's capture stamp may get before "Data stale" and the
 # portal health state "Stale" switch on. 8 x scan interval stays on top.
 CONF_STALE_THRESHOLD_HOURS    = "stale_threshold_hours"
-DEFAULT_STALE_THRESHOLD_HOURS = 72
+# #1917 - 24 h since the maintainer's decision of 2026-12-01 (was 72 h, set in
+# #2209): a 47 h old capture on a Q6 still read as fresh. An explicit value
+# the user saved is kept; the stale-data Repair keeps its own 72 h floor.
+DEFAULT_STALE_THRESHOLD_HOURS = 24
 MIN_STALE_THRESHOLD_HOURS     = 1
 MAX_STALE_THRESHOLD_HOURS     = 168
 MAX_SCAN_INTERVAL     = 60   # minutes — the config-flow selectable ceiling (#1115)

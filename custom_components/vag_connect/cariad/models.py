@@ -548,7 +548,13 @@ class VehicleData:
     # fell back to the ``battery_state_report.soc`` leaf. A poll that omits the HV
     # pair carries only the frozen leaf, so on a car that normally reports HV the
     # reconcile holds the recorded value instead of publishing the stale leaf.
+    # #2096 — True also when a newer paired leaf gave the value: it says that
+    # the VALID pair was in the export. ``field_source_leaf`` names the leaf.
     battery_soc_from_hv: bool | None = None
+    # #2096 — True when the recorded ``battery_soc`` capture time came from a
+    # key pair (the HV pair's or the leaf's). ``reconcile`` compares two SoC
+    # samples by time only then. It travels with a held or carried value.
+    battery_soc_ts_paired: bool | None = None
     battery_available_kwh: float | None = None
     battery_cap_kwh: float | None = None
     # Battery State of Health (%). Only computed when the user supplied the car's
@@ -1041,7 +1047,8 @@ class VehicleData:
     portal_health: str | None = None
     minutes_since_last_snapshot: int | None = None
     # #465 — automatable stale-data flag (True once the car's own capture age
-    # passes the same 72h/8x-interval threshold as the stale-data Repair). None for
+    # passes the stale threshold, default 24 h since #1917, with the 8x-interval
+    # floor; the stale-data Repair keeps its own 72 h floor). None for
     # a read that carries no capture timestamp, so the binary_sensor self-hides.
     data_stale: bool | None = None
 
@@ -1563,6 +1570,10 @@ class VehicleData:
     # the earliest-wins ``subscription_*`` aggregate. Surfaced as an attribute on
     # the existing capabilities_count diagnostic sensor (state unchanged).
     connected_services: list[dict[str, Any]] = field(default_factory=list)
+    # How many services the 40-row breakdown above left out; None when it left
+    # none out. Without it a missing service could not be told apart from one
+    # the cap cut off (a diagnostics file showed 40 of 65 and read as complete).
+    connected_services_omitted: int | None = None
 
     # MyŠkoda 8.18.0 — from the garage document (``VehicleDto``), filled by the
     # coordinator for Škoda. ``workshop_mode`` = ``workshopModeEnabled``;
