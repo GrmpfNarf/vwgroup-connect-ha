@@ -149,7 +149,7 @@ supersedes them as the place to start; the others stay as references.
 
 | Read | Switch needed | What it adds |
 |---|---|---|
-| Overview | none | Battery level, electric and petrol range, charging state, lock, climate state, *Last vehicle sync*, *App request status* |
+| Overview | none | Battery level, electric and petrol range, charging state, lock, climate state, *Last vehicle sync*, *App request status*, *Internet connection* |
 | Charge detail | Read charge detail | Charge limit, charging power, speed and remaining time, charging method |
 | Vehicle Health and Settings | Read Vehicle Health & Settings | Odometer, service and oil-service due, warnings, *Automatically release AC connector*, *Reduced AC charging current*, the vehicle-wide charge limit |
 | Climate detail | Read climate detail | Climate and window-heating state, target and outside temperature, remaining time, start mode |
@@ -214,6 +214,7 @@ the Read switches, intervals and Reset stay in **Configuration**.
 | Doors Locked | binary sensor | Lock device class: **off means locked**. Read-only on purpose. |
 | Climate control state | climate entity | Running state: from the tile's narration on the overview, and from the Start/Stop button on the climate sheet. |
 | Last vehicle sync | sensor (timestamp) | A timestamp inferred from the app's *Synchronised … ago* text: when the car last sent data to the app. Only moves forward ([5](#5-quirks-of-the-vw-app)). |
+| Internet connection | binary sensor (diagnostic) | *Off* while the overview shows the app's banner that the car has no internet connection (*Ihr Fahrzeug hat gerade keine Internetverbindung*); *on* when an overview read shows no banner; unknown when no overview was read. Volkswagen only; from the overview, no extra tap. The English banner wording is seeded, not captured. |
 | App request status | sensor (diagnostic) | *available* or *restricted* ([2.7](#27-the-cars-request-budget)); exists only outside Read-only Mode, and can be unknown until a sync result or a limit is recorded. |
 | Last Update, Data source channel, Source: Companion app (ADB) | sensor, binary sensor | Where the data comes from; the label is the Companion transport. |
 
