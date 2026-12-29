@@ -246,6 +246,13 @@ class CariadBaseClient:
     Token refresh is handled transparently.
     """
 
+    # #2284 — set by authenticate() when the PRIMARY sign-in (strategy #0)
+    # failed and a later strategy took over. Only a flag and the integer HTTP
+    # status (None when unknown) are kept, never an error text, URL or body, so
+    # nothing secret can reach the stale-data repair that reads them.
+    _primary_signin_failed: bool = False
+    _primary_signin_status: int | None = None
+
     def __init__(
         self,
         session: ClientSession,
@@ -618,6 +625,8 @@ class CariadBaseClient:
             strategies = [("idk", {"hybrid_full": False})]
 
         last_err: Exception | None = None
+        self._primary_signin_failed = False
+        self._primary_signin_status = None
         # #1712 — an earlier IDK strategy that hit the EU attestation wall.
         # The strategies after it still run (the portal is the read path these
         # owners rely on), but if they fail too, a GENERIC failure from them
@@ -684,6 +693,15 @@ class CariadBaseClient:
                 last_err = err
                 if isinstance(err, EuropeAttestationError):
                     attestation_err = err
+                elif idx == 0:
+                    # #2284 — the primary sign-in failed (not the by-design
+                    # VW/Audi attestation wall): remember that, and the status.
+                    self._primary_signin_failed = True
+                    _st = getattr(err, "status", None)
+                    self._primary_signin_status = (
+                        _st if isinstance(_st, int) and not isinstance(_st, bool)
+                        else None
+                    )
                 if idx == len(strategies) - 1:
                     # Specific subclasses (terms, consent, portal stop, …) name
                     # an action the user can take and keep precedence.
@@ -715,6 +733,14 @@ class CariadBaseClient:
                 # rather than by un-redacting the message, which can still
                 # carry a callback URL or a token.
                 _status = getattr(err, "status", None)
+                if idx == 0:
+                    # #2284 — same note as the AuthenticationError branch.
+                    self._primary_signin_failed = True
+                    self._primary_signin_status = (
+                        _status
+                        if isinstance(_status, int) and not isinstance(_status, bool)
+                        else None
+                    )
                 _LOGGER.warning(
                     "Auth strategy #%d (kind=%s opts=%s) raised %s%s for %s "
                     "(message redacted to protect tokens)",
@@ -935,14 +961,18 @@ class CariadBaseClient:
                 session, self._email, self._password,
             )
             connector.import_cookies(cookies)
-            # Resume via the prompt=none SILENT re-authorize (connector.refresh):
-            # a live Auth0 SSO cookie re-mints the portal session WITHOUT ever
-            # touching the OTP path (which only lives on the interactive login).
-            # refresh() raises if the SSO is dead — then it's a genuine re-add,
-            # surfaced as a Repair. It NEVER calls begin_login, so no OTP-email
-            # storm on reload. (Mechanism mirrors the rafaelhutter portal client.)
+            # Use a persisted session as-is when it still answers: re-running
+            # the login trigger mints a NEW portal session, and on a freshly
+            # re-added channel that second mint can be refused by the live VCF
+            # read even though the persisted session was fine. The read-only
+            # probe is one cheap GET; only a dead session falls through to the
+            # prompt=none SILENT re-authorize (which re-mints from the Auth0 SSO
+            # cookie without touching the OTP path). refresh() raises if the SSO
+            # is dead — then it's a genuine re-add, surfaced as a Repair. It
+            # NEVER calls begin_login, so no OTP-email storm on reload.
             try:
-                await connector.refresh()
+                if (await connector.session_alive()) is not True:
+                    await connector.refresh()
             except AuthProxyUnavailableError as err:
                 # v4.10.0 (#1679/#1313) — the SITE failed, not the session. Do
                 # NOT arm _supplementary_needs_reauth and do not tell anyone to
@@ -1565,6 +1595,11 @@ class CariadBaseClient:
         if self._tokens.strategy == "mbb":
             return 0
 
+        # #1850: Optional discovery must not consume requests or its own
+        # interval while the account is cooling down.
+        if self._rate_lockout_remaining() > 0:
+            return 0
+
         # Rate-limit per VIN — never re-run within _PROBE_INTERVAL_S.
         now = time.monotonic()
         last = self._probe_last_pass_at.get(vin, 0.0)
@@ -1654,6 +1689,10 @@ class CariadBaseClient:
         Returns the parsed JSON body for 2xx responses, ``None`` otherwise.
         Caller is expected to treat all non-dict returns as no-op.
         """
+        # A hold can begin after the pass started. Discovery does not use
+        # the dedicated recovery request reserved by _request.
+        if self._rate_lockout_remaining() > 0:
+            return None
         headers = {
             "Authorization": f"Bearer {self._access_token}",
             "Accept": "application/json",
@@ -1847,6 +1886,10 @@ class CariadBaseClient:
         finally:
             self._rate_probe_task = None
         self._rate_limit_locked_until = None
+        _LOGGER.info(
+            "%s account rate-limit hold cleared after successful probe",
+            self._brand.name,
+        )
         return result
 
     async def _request_locked(

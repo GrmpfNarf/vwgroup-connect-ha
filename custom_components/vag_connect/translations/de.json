@@ -19,7 +19,8 @@
           "password": "Passwort",
           "spin": "S-PIN (optional, für Türverriegelung)",
           "country": "Region (nur Volkswagen US/Kanada)",
-          "scan_interval": "Aktualisierungsintervall (Minuten)"
+          "scan_interval": "Aktualisierungsintervall (Minuten)",
+          "enable_mbb_commands": "Dauerhafte Zwei-Wege-Befehle (MBB) aktivieren — Car-Net Volkswagen / ältere Audi"
         }
       },
       "mfa": {
@@ -211,6 +212,17 @@
           "reauth_auth0": "Über den Browser anmelden (empfohlen)",
           "reauth_credentials": "E-Mail + Passwort eingeben (nur EU-Data-Act-Portal)"
         }
+      },
+      "audi_headless": {
+        "title": "Bei {brand} anmelden",
+        "description": "Gib die E-Mail-Adresse und das Passwort deines {brand}-Kontos ein. Die Anmeldung läuft direkt — es öffnet sich kein Browserfenster und du musst keine Adresse einfügen. Zeigt {brand} ein Captcha oder einen zusätzlichen Sicherheitsschritt, wirst du automatisch zur Anmeldung im Browser weitergeleitet. Dein Passwort wird nur für diese Anmeldung verwendet und nicht gespeichert.",
+        "data": {
+          "username": "E-Mail-Adresse",
+          "password": "Passwort"
+        },
+        "data_description": {
+          "username": "Die E-Mail-Adresse deines {brand}-Kontos."
+        }
       }
     },
     "error": {
@@ -279,6 +291,7 @@
           "battery_nominal_kwh": "Netto-Nennkapazität der Batterie (kWh, für Batteriezustand)",
           "fuel_tank_capacity": "Tankgröße (Liter, für Tankfüllung %)",
           "stale_threshold_hours": "Daten veraltet nach (Stunden)",
+          "confirm_timeout_s": "Zeitlimit für Befehlsbestätigung (Sekunden)",
           "enable_reverse_geocoding": "Adress-Auflösung (Parkposition)",
           "force_ppe_climate": "Audi PPE/PPC Klima-Body (Q6/A6 e-tron, RS e-tron GT Facelift, A3 2024+ PHEV)",
           "enable_push_mqtt": "Skoda Push-Updates (MQTT, EXPERIMENTELL)",
@@ -302,6 +315,8 @@
           "abrp_api_key": "ABRP-api_key (Entwicklerschlüssel)",
           "abrp_user_token": "ABRP-Token (pro Fahrzeug)",
           "keep_raw_datasets": "Rohe EU-Data-Act-Datensätze behalten (Diagnose)",
+          "cache_render_images": "Kopien der Fahrzeugbilder für Dashboard-Karten speichern (/local/vehicles)",
+          "show_maintainer_notices": "Hinweise des Projekts anzeigen",
           "auto_utility_meters": "Monatliche Zähler automatisch anlegen (geladene Energie, Kilometer)",
           "test_cohort": "Hilf mit, VW Group Connect zu verbessern (freiwillige Testgruppe)",
           "vwde_cred_relogin": "Volkswagen.de: bei totgelaufener Web-Sitzung mit gespeichertem Passwort neu anmelden",
@@ -310,10 +325,13 @@
           "skoda_official_api_key": "Offizieller Škoda-API-Schlüssel — nutzt die offizielle Hersteller-API als Live-Datenquelle (und Failover)",
           "clear_skoda_official_key": "Gespeicherten offiziellen Škoda-API-Schlüssel löschen (ein neuer wird automatisch erstellt, falls dein Login das unterstützt)",
           "skoda_official_mode": "Škoda Offizielle-API-Quellenmodus",
-          "switch_vwde_only": "Diesen Eintrag nur auf Volkswagen.de umstellen (nicht umkehrbar, nur lesen)"
+          "switch_vwde_only": "Diesen Eintrag nur auf Volkswagen.de umstellen (nicht umkehrbar, nur lesen)",
+          "spritmonitor_setup": "Ladelog auf Spritmonitor.de einrichten",
+          "companion_pair": "Companion-Telefon mit dem Add-on koppeln"
         },
         "data_description": {
           "stale_threshold_hours": "Wie alt der Erfassungszeitpunkt des Fahrzeugs werden darf, bevor \"Daten veraltet\" und der Portal-Zustand \"Veraltet\" anspringen. Standard 24 Stunden, Bereich 1 bis 168. Nie weniger als 8 Aktualisierungsintervalle. Die Reparatur-Meldung zu veralteten Daten behält ihre eigene Untergrenze von 72 Stunden, ein kleinerer Wert löst sie also nicht früher aus.",
+          "confirm_timeout_s": "Wie lange auf die Bestätigung eines Sperr-, Entsperr-, Klima- oder Ladebefehls durch das Fahrzeug gewartet wird, bevor er als unbestätigt gemeldet wird. Standard 30 Sekunden, Bereich 15 bis 300. Der Befehl kehrt weiterhin sofort zurück, sobald das Fahrzeug ihn bestätigt oder ablehnt, und wird nie erneut gesendet. Ein höherer Wert verlängert nur die Wartezeit bei einem Fahrzeug, das langsam aufwacht.",
           "enable_reverse_geocoding": "Sendet GPS der Parkposition an OpenStreetMap Nominatim, um Straße/Stadt zu ermitteln. Standard: aus (Datenschutz).",
           "force_ppe_climate": "Nur für Audi relevant. Erzwingt das neue PPE/PPC Body-Format beim Klima-Start. Nur aktivieren wenn du einen Q6 e-tron, A6 e-tron, RS e-tron GT Facelift oder A3 2024+ PHEV besitzt — sonst antwortet die API mit 400. Integration nach Aktivierung neu laden.",
           "enable_push_mqtt": "EXPERIMENTELL: Nur für Skoda. Aktiviert MQTT-basierte Echtzeit-Updates vom Skoda mysmob Backend (benötigt aiomqtt + firebase-messaging Python-Pakete — derzeit lazy-imported, nicht vorinstalliert). Foundation-Phase in v1.18.0; Live-Aktivierung wartet auf Validierung durch Community-Tester. Wenn Push nicht verfügbar ist, fällt die Integration still auf Polling zurück. Integration nach Aktivierung neu laden.",
@@ -330,10 +348,13 @@
           "abrp_api_key": "Ein Entwickler-/Partnerschlüssel, den du bei iternio registrierst (wir liefern keinen). Identifiziert die Integration. Wird nie protokolliert.",
           "abrp_user_token": "Der 'Generic'-Token aus der ABRP-App: Einstellungen -> dein Auto -> Live Data. Wird nie protokolliert.",
           "keep_raw_datasets": "Nur auf dem EU-Data-Act-Portal-Kanal sinnvoll. Wenn aktiv, werden die letzten paar rohen Datensatz-ZIPs des Portals auf der Festplatte behalten (unter .storage, pro Fahrzeug und größenbegrenzt), damit sich ein falscher oder fehlender Wert aus genau den Bytes reproduzieren lässt, die dein Auto gesendet hat. Diese Dateien enthalten GPS, VIN und Telemetrie, deshalb ist die Option standardmäßig aus – schalte sie nur zur Fehlersuche ein.",
+          "cache_render_images": "Standardmäßig aus. Wenn aktiv, werden Kopien der Fahrzeugbilder im Ordner www/vehicles deines Home Assistant gespeichert, damit deine eigenen Dashboard-Karten sie unter /local/vehicles/ anzeigen können. Home Assistant liefert diesen Ordner ohne Anmeldung aus, jeder, der deinen Home Assistant erreichen kann, kann diese Dateien also öffnen. Die Bild-Entitäten brauchen die Kopien nicht und funktionieren in beiden Fällen. Wenn aus, wird nichts gespeichert, und von dieser Integration früher gespeicherte Kopien werden entfernt. Eine Änderung greift nach dem Neuladen der Integration oder einem Neustart von Home Assistant.",
+          "show_maintainer_notices": "Zeigt Hinweise des Projekts als Reparatur-Meldungen an, zum Beispiel wenn ein Update ein Anmeldeproblem behebt. Die signierte Liste lädt die Integration etwa zweimal am Tag aus dem GitHub-Repository des Projekts, außerdem nach dem Start von Home Assistant und wenn du diese Einstellung einschaltest, die Fahrzeugmarke eines Eintrags änderst oder einen Eintrag hinzufügst, entfernst, aktivierst oder deaktivierst. Aus der Integration werden keine Daten mitgeschickt; GitHub sieht deine IP-Adresse und die Uhrzeit. Schaltest du das bei einem Eintrag aus, ist es für alle Einträge aus.",
           "auto_utility_meters": "Standardmäßig aus. Wenn aktiviert, legt die Integration Home-Assistant-utility_meter-Helfer an, die geladene Energie und Kilometer pro Kalendermonat summieren – je einer pro Fahrzeug. Die Option erscheint nur, wenn ein passender Quellsensor bereits vorhanden ist. Es sind dauerhafte Helfer: Beim Wiederausschalten werden keine neuen mehr erstellt, bereits angelegte bleiben aber bestehen – entferne diese unter Einstellungen → Geräte & Dienste → Helfer.",
           "test_cohort": "Standardmäßig aus. Wenn du das einschaltest, darf die Integration experimentelle Abfragen an deinem Auto ausprobieren — etwa den laufenden Versuch, den GPS-Standort für Volkswagen-EU-Fahrzeuge auszulesen — und dir hin und wieder eine wegklickbare Benachrichtigung zeigen, die dich bittet, eine Diagnosedatei zu teilen, damit eine neue Funktion für dein Modell bestätigt werden kann. 5.2.1+: Weder VIN noch GPS, Tokens oder E-Mail sind je enthalten. Ältere Versionen haben die volkswagen.de-Session-Cookies und die Konto-Tokens nicht herausgefiltert, bitte vor dem Anhängen einer Datei aktualisieren. So werden neue Funktionen für dein Auto und für alle freigeschaltet, die dasselbe Modell fahren — und du kannst es jederzeit wieder ausschalten.",
           "vwde_cred_relogin": "Standardmäßig aus. Betrifft nur den Volkswagen.de-Lesekanal. Wenn die stille Sitzungs-Wiederherstellung fehlschlägt, meldet sich die Integration mit dem bereits gespeicherten Passwort neu an, statt dich zu bitten, den Kanal neu hinzuzufügen. Das kann dazu führen, dass Volkswagen höchstens alle 15 Minuten einen E-Mail-Code schickt; wird ein Code verlangt, kann er nicht automatisch eingegeben werden, und du wirst gebeten, den Kanal neu hinzuzufügen.",
-          "vweu_device_grant": "Nur Volkswagen, BETA. Fügt Zwei-Wege-Steuerung (Ver-/Entriegeln, Klima, Laden) und Live-CARIAD-Daten hinzu, indem du dich mit deiner Volkswagen ID anmeldest. Volkswagen stellt hier nur ein 1-Stunden-Token aus, deshalb wird dein Passwort gespeichert, um es automatisch zu erneuern — es wird nur an Volkswagens eigenen Login-Server gesendet und nie in Logs oder Diagnose geschrieben. Wenn du lieber kein Passwort speichern möchtest, nutze stattdessen die nur-lesenden Kanäle. Das Anhaken öffnet den Anmeldeschritt."
+          "vweu_device_grant": "Nur Volkswagen, BETA. Fügt Zwei-Wege-Steuerung (Ver-/Entriegeln, Klima, Laden) und Live-CARIAD-Daten hinzu, indem du dich mit deiner Volkswagen ID anmeldest. Volkswagen stellt hier nur ein 1-Stunden-Token aus, deshalb wird dein Passwort gespeichert, um es automatisch zu erneuern — es wird nur an Volkswagens eigenen Login-Server gesendet und nie in Logs oder Diagnose geschrieben. Wenn du lieber kein Passwort speichern möchtest, nutze stattdessen die nur-lesenden Kanäle. Das Anhaken öffnet den Anmeldeschritt.",
+          "spritmonitor_setup": "Trägt jeden abgeschlossenen Ladevorgang als Eintrag bei deinem Fahrzeug auf Spritmonitor.de ein. Gesendet wird erst, wenn du in den nächsten Schritten einem Auto ein Spritmonitor-Fahrzeug zuordnest."
         }
       },
       "add_vwde": {
@@ -406,6 +427,33 @@
       "switch_vwde_only": {
         "title": "Nur noch Volkswagen.de verwenden",
         "description": "Dieser Eintrag liest danach nur noch von volkswagen.de, mit dem gespeicherten volkswagen.de-Login. Die anderen Kanäle, zum Beispiel das EU-Data-Act-Portal, werden abgeschaltet. Der Eintrag ist dann schreibgeschützt: Fernbefehle sind nicht mehr verfügbar. Fahrzeuge und Entitäten bleiben gleich.\n\nHier lässt sich das nicht rückgängig machen. Um zurückzugehen, fügst du den Portal-Kanal erneut hinzu oder richtest den Eintrag neu ein. Das lässt sich hier nicht rückgängig machen: Um wieder das EU-Data-Act-Portal als Hauptkanal zu nutzen, füge den Eintrag neu hinzu."
+      },
+      "spritmonitor": {
+        "title": "Ladelog auf Spritmonitor.de",
+        "description": "Gib einen API-Token von Spritmonitor.de ein (Passwort ändern → API Zugriffstokens → Neuen Token erzeugen). Leer lassen, um das Senden für alle Autos zu beenden.\n\nGesendet wird je abgeschlossenem Ladevorgang: Datum, Kilometerstand, Energie in kWh, Ladestand am Ende, Ladedauer und AC/DC. Kein Standort und keine FIN.",
+        "data": {
+          "spritmonitor_token": "API-Token"
+        }
+      },
+      "spritmonitor_vehicle": {
+        "title": "Ladelog auf Spritmonitor.de: Fahrzeug",
+        "description": "Wähle ein Auto und das Spritmonitor-Fahrzeug, in das seine Ladevorgänge eingetragen werden. Gesendet wird ab dem nächsten Ladevorgang; frühere werden nicht nachgetragen. Für ein weiteres Auto diesen Schritt erneut öffnen.",
+        "data": {
+          "vehicle": "Auto",
+          "spritmonitor_send": "Ladevorgänge dieses Autos senden",
+          "spritmonitor_vehicle": "Spritmonitor-Fahrzeug"
+        },
+        "data_description": {
+          "spritmonitor_vehicle": "Es werden nur Fahrzeuge mit Stromtank angezeigt. Trage auf Spritmonitor.de die Batteriekapazität des Fahrzeugs ein (Fahrzeug bearbeiten → Batteriekapazität), sonst werden Ladevorgänge ohne Ladestand gespeichert."
+        }
+      },
+      "companion_pair": {
+        "title": "Companion-Telefon koppeln",
+        "description": "Gib den sechsstelligen Kopplungscode vom Telefon ein (Entwickleroptionen → Drahtloses Debugging → Gerät mit Kopplungscode koppeln). Wenn das Add-on mehr als ein Telefon kennt, gib zusätzlich die dort angezeigte Kopplungsadresse als IP:Port an. Nach dem Absenden zeigt der Status-Sensor des Add-ons den Fortschritt. Der Code wird einmal verwendet und nie gespeichert.",
+        "data": {
+          "pairing_code": "Kopplungscode (sechsstellig)",
+          "pairing_address": "Kopplungsadresse (IP:Port, optional)"
+        }
       }
     },
     "error": {
@@ -430,7 +478,14 @@
       "portal_interaction_required": "Das EU-Data-Act-Portal benötigt eine einmalige Aktion in deinem Browser oder der Marken-App (z. B. AGB akzeptieren, Einwilligung bestätigen, Onboarding/Region-Auswahl abschließen), bevor der headless-Zugriff funktioniert. Das ist KEIN Passwort-Problem — öffne das Portal einmal im Browser, schließe die Abfrage ab und versuche es erneut.",
       "too_many_requests": "Account vorübergehend gesperrt (zu viele Anmeldeversuche). Bitte 15 Minuten warten.",
       "two_factor_required": "Zwei-Faktor-Bestätigung nötig. Einmal manuell in der App anmelden und den Code per E-Mail bestätigen.",
-      "upstream_unavailable": "VW-Backend vorübergehend nicht erreichbar. Das ist ein Server-Problem bei VW, KEIN Anmeldefehler. Bitte 5–15 Minuten warten und nochmal versuchen. Die Integration NICHT neu konfigurieren."
+      "upstream_unavailable": "VW-Backend vorübergehend nicht erreichbar. Das ist ein Server-Problem bei VW, KEIN Anmeldefehler. Bitte 5–15 Minuten warten und nochmal versuchen. Die Integration NICHT neu konfigurieren.",
+      "spritmonitor_token_refused": "Spritmonitor.de hat diesen API-Token nicht angenommen.",
+      "spritmonitor_app_refused": "Spritmonitor.de hat diese Version von VW Group Connect abgelehnt. Bitte die Integration aktualisieren.",
+      "spritmonitor_no_tank": "Dein Spritmonitor.de-Konto hat kein Fahrzeug mit Stromtank. Lege das Fahrzeug dort zuerst mit der Kraftstoffart Strom an.",
+      "spritmonitor_unreachable": "Spritmonitor.de konnte nicht erreicht werden. Bitte erneut versuchen.",
+      "companion_pair_code_invalid": "Der Kopplungscode muss genau sechs Ziffern haben.",
+      "companion_pair_address_invalid": "Die Kopplungsadresse muss eine IPv4-Adresse mit Port sein, zum Beispiel 192.168.1.9:37215.",
+      "companion_pair_failed": "Die Kopplung ist fehlgeschlagen. Stelle sicher, dass der Kopplungsbildschirm des Telefons mit einem neuen Code offen ist, dass kein Telefon bereits verbunden ist und dass das ADB-Bridge-Add-on aktuell ist. Mehr dazu zeigt der Status-Sensor des Add-ons."
     },
     "abort": {
       "not_volkswagen": "Dieser Kanal ist nur für Volkswagen verfügbar.",
@@ -714,6 +769,18 @@
       },
       "next_charging_time": {
         "name": "Nächste Ladezeit"
+      },
+      "eu_data_act_profile_current": {
+        "name": "Ladestrommodus der Profile (EU Data Act)"
+      },
+      "eu_data_act_profiles": {
+        "name": "Ladeprofildetails (EU Data Act)"
+      },
+      "eu_data_act_timer_slots": {
+        "name": "Gemeldete Timer und Ladezeitfenster (EU Data Act)"
+      },
+      "eu_data_act_profile_soc": {
+        "name": "Gemeldete Ladeprofile (EU Data Act)"
       },
       "charging_profiles_count": {
         "name": "Anzahl Ladeprofile"
@@ -1206,6 +1273,15 @@
       "charge_time_display": {
         "name": "Ladezeit-Details"
       },
+      "eu_data_act_cruising_ranges": {
+        "name": "Gemeldete Motorreichweiten (EU Data Act)"
+      },
+      "eu_data_act_plug_details": {
+        "name": "Gemeldete Ladeanschlussdetails (EU Data Act)"
+      },
+      "eu_data_act_consumption_values": {
+        "name": "Gemeldete Verbrauchswerte (EU Data Act)"
+      },
       "charging_plug1_flap_lock_state": {
         "name": "Ladeklappe 1 Verriegelung"
       },
@@ -1499,6 +1575,45 @@
       },
       "cyclic_trip_distance_km": {
         "name": "Strecke seit dem Tanken"
+      },
+      "cyclic_trip_avg_speed_kmh": {
+        "name": "Ø Geschwindigkeit seit dem Tanken"
+      },
+      "cyclic_trip_duration_min": {
+        "name": "Fahrzeit seit dem Tanken"
+      },
+      "cyclic_trip_start_mileage_km": {
+        "name": "Kilometerstand beim Tanken"
+      },
+      "cyclic_trip_avg_fuel_consumption_l_100km": {
+        "name": "Ø Kraftstoffverbrauch seit dem Tanken"
+      },
+      "cyclic_trip_avg_electric_consumption_kwh_100km": {
+        "name": "Ø Stromverbrauch seit dem Tanken"
+      },
+      "cyclic_trip_avg_aux_consumption_kwh_100km": {
+        "name": "Ø Nebenverbraucher seit dem Tanken"
+      },
+      "cyclic_trip_avg_gas_consumption_kg_100km": {
+        "name": "Ø Gasverbrauch seit dem Tanken"
+      },
+      "cyclic_trip_avg_recuperation_kwh_100km": {
+        "name": "Ø Rekuperation seit dem Tanken"
+      },
+      "cyclic_trip_range_gain_km": {
+        "name": "Reichweitengewinn seit dem Tanken"
+      },
+      "cyclic_trip_zero_emission_km": {
+        "name": "Emissionsfreie Strecke seit dem Tanken"
+      },
+      "terminal_state": {
+        "name": "Klemmenstatus"
+      },
+      "terminal_15_state": {
+        "name": "Klemme 15 (Zündung)"
+      },
+      "terminal_s_state": {
+        "name": "Klemme S (Zubehör)"
       },
       "climatisation_duration_raw": {
         "name": "Klimatisierungsdauer (Rohwert)"
@@ -1895,6 +2010,19 @@
       },
       "outside_temp_sensor_status": {
         "name": "Status Außentemperaturfühler"
+      },
+      "companion_addon_status": {
+        "name": "Status des Companion-Add-ons",
+        "state": {
+          "connected": "Telefon verbunden",
+          "pairing": "Kopplung läuft",
+          "needs_address": "Kopplungsadresse nötig",
+          "pairing_failed": "Kopplung fehlgeschlagen",
+          "starting": "Startet",
+          "adb_error": "ADB-Fehler",
+          "waiting_for_phone": "Wartet auf ein Telefon",
+          "unreachable": "Add-on nicht erreichbar"
+        }
       }
     },
     "binary_sensor": {
@@ -2338,6 +2466,18 @@
       "climatisation_switch": {
         "name": "Klimaanlage"
       },
+      "climate_seat_fl": {
+        "name": "Sitz vorne links"
+      },
+      "climate_seat_fr": {
+        "name": "Sitz vorne rechts"
+      },
+      "climate_seat_rl": {
+        "name": "Sitz hinten links"
+      },
+      "climate_seat_rr": {
+        "name": "Sitz hinten rechts"
+      },
       "charging_switch": {
         "name": "Ladevorgang"
       },
@@ -2764,7 +2904,11 @@
     },
     "stale_data": {
       "title": "{car}: Fahrzeugdaten seit {age} h nicht mehr aktualisiert",
-      "description": "Die letzten Daten, die dein Auto gemeldet hat, wurden vor etwa **{age} Stunden** erfasst – obwohl die Integration weiterhin erfolgreich abfragt. Dafür gibt es zwei mögliche Gründe: Entweder steht das Auto einfach geparkt und im Ruhezustand (völlig normal – da musst du nichts tun), oder die Quelle, aus der es gelesen wird, liefert keine frischen Werte mehr.\n\nDie Werte, die du gerade siehst, sind die zuletzt bekannten — nicht die aktuellen.\n\n**Wenn dieses Auto über das EU-Data-Act-Portal gelesen wird** (der Datenquellen-Sensor sagt es dir), ist ein ausgelaufener Datenstrom die übliche Ursache: öffne `eu-data-act.vwgroup-datahub.com` und prüfe, ob die durchgehende 15-Minuten-Anforderung für *dieses* Auto noch da ist. Neu anlegen nur, wenn sie weg ist — eine funktionierende Anforderung lässt du in Ruhe.\n\n**Wenn es über einen Markenkanal gelesen wird**, gibt es nichts neu hinzuzufügen: dann hat sich das Auto selbst seitdem nicht gemeldet.\n\nDiese Warnung verschwindet automatisch, sobald ein aktuellerer Wert eintrifft."
+      "description": "Die letzten Daten, die dein Auto gemeldet hat, wurden vor etwa **{age} Stunden** erfasst – obwohl die Integration weiterhin erfolgreich abfragt. Dieses Alter ist der Erfassungszeitpunkt von `{field}` (Quelle: {source}). Dafür gibt es zwei mögliche Gründe: Entweder steht das Auto einfach geparkt und im Ruhezustand (völlig normal – da musst du nichts tun), oder die Quelle, aus der es gelesen wird, liefert keine frischen Werte mehr.\n\nDie Werte, die du gerade siehst, sind die zuletzt bekannten — nicht die aktuellen.\n\n**Wenn dieses Auto über das EU-Data-Act-Portal gelesen wird** (der Datenquellen-Sensor sagt es dir), ist ein ausgelaufener Datenstrom die übliche Ursache: öffne `eu-data-act.vwgroup-datahub.com` und prüfe, ob die durchgehende 15-Minuten-Anforderung für *dieses* Auto noch da ist. Neu anlegen nur, wenn sie weg ist — eine funktionierende Anforderung lässt du in Ruhe.\n\n**Wenn es über einen Markenkanal gelesen wird**, gibt es nichts neu hinzuzufügen: dann hat sich das Auto selbst seitdem nicht gemeldet.\n\nDiese Warnung verschwindet automatisch, sobald ein aktuellerer Wert eintrifft."
+    },
+    "stale_data_signin": {
+      "title": "{car}: Fahrzeugdaten seit {age} h nicht mehr aktualisiert",
+      "description": "Die letzten Daten deines Autos wurden vor etwa **{age} Stunden** erfasst, obwohl die Integration weiterhin erfolgreich abfragt. Dieses Alter ist der Erfassungszeitpunkt von `{field}` (Quelle: {source}).\n\nDie Integration hat sich zuletzt über eine Ersatzanmeldung an deinem Konto angemeldet, weil die primäre Anmeldung fehlgeschlagen ist (HTTP-Status: {status}). Die angezeigten Werte sind die zuletzt bekannten, keine Live-Werte.\n\nEin geparktes Auto meldet ebenfalls nichts Neues. Das ist normal. Das kannst du versuchen: den Integrationseintrag neu laden und in der App der Marke prüfen, ob Nutzungsbedingungen oder Einwilligungen auf deine Zustimmung warten. Schlägt die Anmeldung weiterhin fehl, eröffne ein Issue und hänge ein Debug-Protokoll an.\n\nDiese Warnung verschwindet automatisch, sobald ein aktuellerer Wert eintrifft."
     },
     "historical_timeout": {
       "title": "{vin}: Einmaliger historischer Export nicht abgeschlossen",
@@ -2807,6 +2951,10 @@
           "entry_gone": "Dieser Integrationseintrag existiert nicht mehr."
         }
       }
+    },
+    "maintainer_notice": {
+      "title": "{title}",
+      "description": "{description}"
     }
   },
   "selector": {

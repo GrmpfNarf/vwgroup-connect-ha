@@ -44,8 +44,11 @@ from .const import (
     CONF_FUEL_TANK_CAPACITY,
     CONF_STALE_THRESHOLD_HOURS,
     CONF_KEEP_RAW_DATASETS,
+    CONF_CACHE_RENDER_IMAGES,
+    CONF_SHOW_MAINTAINER_NOTICES,
     CONF_BRAND,
     CONF_CLIENT_ID_OVERRIDE,
+    CONF_CONFIRM_TIMEOUT_S,
     CONF_COUNTRY,
     CONF_DRIVEPULSE_LINKS,
     CONF_EU_DATA_ACT_AUTO_KICKOFF,
@@ -79,9 +82,12 @@ from .const import (
     CONF_SUPPLEMENTARY_TIBBER_TOKENS,
     CONF_WEBSITE_AUTHPROXY,
     CONF_WEBSITE_COOKIES,
+    DEFAULT_CONFIRM_TIMEOUT_S,
     DEFAULT_SCAN_INTERVAL,
     DEFAULT_STALE_THRESHOLD_HOURS,
+    MAX_CONFIRM_TIMEOUT_S,
     MAX_STALE_THRESHOLD_HOURS,
+    MIN_CONFIRM_TIMEOUT_S,
     MIN_STALE_THRESHOLD_HOURS,
     DOMAIN,
     MIN_SCAN_INTERVAL,
@@ -229,7 +235,34 @@ _LITERS_SELECTOR = NumberSelector(
     )
 )
 
+# #2756 — seconds to poll a just-accepted command for confirmation before
+# reporting it unconfirmed. 30 s is the old fixed window; raise it for a car
+# that wakes slowly.
+_CONFIRM_TIMEOUT_SELECTOR = NumberSelector(
+    NumberSelectorConfig(
+        min=MIN_CONFIRM_TIMEOUT_S,
+        max=MAX_CONFIRM_TIMEOUT_S,
+        step=5,
+        mode=NumberSelectorMode.BOX,
+        unit_of_measurement="s",
+    )
+)
+
 _BOOL_SELECTOR = BooleanSelector()
+
+
+def _valid_ipv4_port(value: str) -> bool:
+    """True for an ``IPv4:port`` pairing address (local validation, #968)."""
+    import ipaddress  # noqa: PLC0415
+
+    host, sep, port = value.rpartition(":")
+    if not sep or not host or not port.isdigit():
+        return False
+    try:
+        ipaddress.IPv4Address(host)
+    except ValueError:
+        return False
+    return 1 <= int(port) <= 65535
 
 
 # ── Credential validation ─────────────────────────────────────────────────────
@@ -263,6 +296,7 @@ async def _validate_credentials(
         NorthAmericaAttestationError,
         PorscheCaptchaRequiredError,
         PorscheLoginWallError,
+        PortalInteractionRequiredError,
         RateLimitError,
         TermsAndConditionsError,
         TwoFactorRequiredError,
@@ -384,6 +418,19 @@ async def _validate_credentials(
             raise ValueError(
                 f"porsche_login_wall:{err.screen}|{err.marker}"
             ) from err
+        except PortalInteractionRequiredError as err:
+            # #2688/#465 — the EU Data Act portal stopped on a one-time
+            # interactive step (consent / onboarding / region / a changed
+            # sign-in / a temporary block), NOT a wrong password. As a subclass
+            # of AuthenticationError this must precede the generic catch, or a
+            # valid-credential VW EU owner is told their password is wrong on
+            # reauth. Mirrors _oportal_test_login (the options-flow validator).
+            _LOGGER.warning(
+                "VW Group Connect (%s): the portal needs a one-time interactive "
+                "step, not a credentials change: %s",
+                brand, err,
+            )
+            raise ValueError("portal_interaction_required") from err
         except AuthenticationError as err:
             _LOGGER.warning("VW Group Connect auth failed (%s): %s", brand, err)
             raise ValueError("invalid_credentials") from err
@@ -1580,7 +1627,10 @@ class VagConnectConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type: i
 
         if user_input is not None:
             brand = user_input[CONF_BRAND]
-            from .cariad.auth._auth0 import is_offered  # noqa: PLC0415
+            from .cariad.auth._auth0 import (  # noqa: PLC0415
+                is_headless_offered,
+                is_offered,
+            )
 
             # #1712 — the browser (Auth0/PKCE) sign-in. Audi's device-code grant
             # is retired (#1364), so Audi takes the browser sign-in straight
@@ -1598,6 +1648,12 @@ class VagConnectConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type: i
                 self._auth0_reauth_entry_id = ""
                 self._auth0_url = ""
                 self._auth0_route = None
+                # #2373 — Audi's exchange is proven AND its headless credential
+                # login is proven (AUTH0_PROVEN), so offer e-mail + password
+                # without a browser first; the browser paste stays the automatic
+                # fallback on a captcha or any wall the headless flow can't clear.
+                if is_headless_offered(brand):
+                    return await self.async_step_audi_headless()
                 return await self.async_step_auth0()
             if brand == "skoda":
                 # v3.0.1 — VW revoked Škoda's device_code grant (403
@@ -2145,8 +2201,16 @@ class VagConnectConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type: i
                 # The flag is derived from the reason, never set on its own.
                 self._dag_mbb_ineligible = reason == "not_enrolled"
             _LOGGER.warning(
-                "Browser login Phase 2 failed for %s: %s (%s)",
-                self._dag_brand, type(err).__name__, reason,
+                # #2752 — carry the error detail (``self._dag_error`` =
+                # ``str(err)``) so a reporter who pastes this WARNING gets the
+                # IDP's actual reason, not just the exception class. Until now
+                # the reason lived only in ``_dag_error`` and was never logged
+                # or shown, so a device-grant rejection read as a bare
+                # "AuthenticationError (unknown)". The MBB-mint error's
+                # ``str()`` is already redacted (#1355: the account UUID is an
+                # attribute, never in the message), so no PII leaks here.
+                "Browser login Phase 2 failed for %s: %s (%s) — %s",
+                self._dag_brand, type(err).__name__, reason, self._dag_error,
             )
         finally:
             sess = getattr(self, "_dag_session", None)
@@ -2376,6 +2440,79 @@ class VagConnectConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type: i
         """Initial setup: show the brand's sign-in URL, take the pasted callback."""
         return await self._auth0_form("auth0", user_input)
 
+    async def async_step_audi_headless(
+        self, user_input: dict[str, Any] | None = None
+    ) -> config_entries.ConfigFlowResult:
+        """#2373 — Audi sign-in with e-mail + password, no browser.
+
+        Drives the Auth0 Universal Login headless and exchanges the code on the
+        same route the browser step uses, so the resulting entry is identical to
+        a browser sign-in: a refresh token, no stored password. A captcha or any
+        wall the headless flow cannot clear hands over to the browser paste step
+        (:meth:`async_step_auth0`), which has neither; a wrong e-mail/password
+        stays on this form.
+        """
+        import aiohttp  # noqa: PLC0415
+
+        from .cariad.auth import _auth0  # noqa: PLC0415
+        from .cariad.exceptions import (  # noqa: PLC0415
+            AuthenticationError,
+            TokenRefreshRetryError,
+        )
+
+        errors: dict[str, str] = {}
+        if not self._auth0_url or self._auth0_route is None:
+            self._auth0_new_attempt()
+
+        if user_input is not None:
+            email = str(user_input.get(CONF_USERNAME, "") or "").strip()
+            password = str(user_input.get(CONF_PASSWORD, "") or "")
+            try:
+                async with aiohttp.ClientSession() as session:
+                    code = await _auth0.Auth0HeadlessLogin(
+                        session, brand=self._auth0_brand
+                    ).login(
+                        self._auth0_url, self._auth0_route,
+                        email=email, password=password,
+                    )
+                    self._auth0_tokens = await _auth0.Auth0Grant(
+                        session, brand=self._auth0_brand
+                    ).exchange_code(
+                        self._auth0_route, code, self._auth0_verifier
+                    )
+            except _auth0.Auth0HeadlessUnavailable:
+                # A captcha or a screen the headless flow can't clear. The browser
+                # paste step has neither — hand over rather than fail.
+                # (Auth0CaptchaRequired is a subtype and is caught here too.)
+                _LOGGER.info(
+                    "Audi headless sign-in hit a wall; falling back to the "
+                    "browser sign-in"
+                )
+                return await self.async_step_auth0()
+            except AuthenticationError:
+                # Wrong e-mail/password. The code/state is spent, so arm a fresh
+                # attempt before the user retries.
+                errors["base"] = "invalid_credentials"
+                self._auth0_new_attempt()
+            except TokenRefreshRetryError:
+                errors["base"] = "cannot_connect"
+            except Exception:  # noqa: BLE001 — flow-level backstop
+                _LOGGER.exception("Audi headless sign-in failed")
+                errors["base"] = "unknown"
+            else:
+                self._auth0_user_input = dict(user_input)
+                return await self._finish_auth0()
+
+        return self.async_show_form(
+            step_id="audi_headless",
+            data_schema=vol.Schema({
+                vol.Required(CONF_USERNAME): _USERNAME_SELECTOR,
+                vol.Required(CONF_PASSWORD): _PASSWORD_SELECTOR,
+            }),
+            description_placeholders={"brand": _brand_label(self._auth0_brand)},
+            errors=errors,
+        )
+
     async def async_step_reauth_auth0(
         self, user_input: dict[str, Any] | None = None
     ) -> config_entries.ConfigFlowResult:
@@ -2407,6 +2544,37 @@ class VagConnectConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type: i
         self._reauth_skip_auth0_menu = True
         return await self.async_step_reauth_confirm(user_input)
 
+    def _auth0_new_attempt(self) -> None:
+        """Arm a fresh Auth0 attempt: new PKCE pair, state, route and URL.
+
+        Shared by the browser paste step (:meth:`_auth0_form`) and the headless
+        credential step (:meth:`async_step_audi_headless`), so both drive the same
+        route and exchange. The verifier stays on the flow for the exchange; only
+        the challenge travels in the authorize URL.
+        """
+        from .cariad.auth import _auth0  # noqa: PLC0415
+
+        verifier, challenge = _auth0.new_pkce_pair()
+        self._auth0_verifier = verifier
+        self._auth0_state = _auth0.new_state()
+        # Audi has a catchable localhost callback (copy the address bar); the
+        # others only an app-scheme one (a tester reads the code from the
+        # browser's dev tools). Pick the catchable route when there is one, so
+        # the UX is the friendliest the brand allows.
+        routes = _auth0.routes_for(self._auth0_brand)
+        self._auth0_route = next((r for r in routes if r.catchable), routes[0])
+        hass_cfg = getattr(self.hass, "config", None)
+        lang = str(getattr(hass_cfg, "language", "") or "en")
+        country = str(getattr(hass_cfg, "country", "") or "")
+        ui_locales = f"{lang}-{country.upper()}" if country else lang
+        self._auth0_url = _auth0.authorization_url_for(
+            self._auth0_route,
+            code_challenge=challenge,
+            state=self._auth0_state,
+            nonce=_auth0.new_state(),
+            ui_locales=ui_locales,
+        )
+
     async def _auth0_form(
         self, step_id: str, user_input: dict[str, Any] | None
     ) -> config_entries.ConfigFlowResult:
@@ -2420,32 +2588,8 @@ class VagConnectConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type: i
 
         errors: dict[str, str] = {}
 
-        def _new_attempt() -> None:
-            verifier, challenge = _auth0.new_pkce_pair()
-            self._auth0_verifier = verifier
-            self._auth0_state = _auth0.new_state()
-            # Audi has a catchable localhost callback (copy the address bar);
-            # the others only an app-scheme one (a tester reads the code from
-            # the browser's dev tools). Pick the catchable route when there is
-            # one, so the UX is the friendliest the brand allows.
-            routes = _auth0.routes_for(self._auth0_brand)
-            self._auth0_route = next(
-                (r for r in routes if r.catchable), routes[0]
-            )
-            hass_cfg = getattr(self.hass, "config", None)
-            lang = str(getattr(hass_cfg, "language", "") or "en")
-            country = str(getattr(hass_cfg, "country", "") or "")
-            ui_locales = f"{lang}-{country.upper()}" if country else lang
-            self._auth0_url = _auth0.authorization_url_for(
-                self._auth0_route,
-                code_challenge=challenge,
-                state=self._auth0_state,
-                nonce=_auth0.new_state(),
-                ui_locales=ui_locales,
-            )
-
         if not self._auth0_url or self._auth0_route is None:
-            _new_attempt()
+            self._auth0_new_attempt()
 
         if user_input is not None:
             pasted = str(user_input.get("callback_url", "") or "")
@@ -2472,7 +2616,7 @@ class VagConnectConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type: i
                     # the provider refused it, the attempt is spent — start a
                     # fresh one.
                     errors["base"] = "auth0_auth_failed"
-                    _new_attempt()
+                    self._auth0_new_attempt()
                 except TokenRefreshRetryError:
                     errors["base"] = "cannot_connect"
                 except Exception:  # noqa: BLE001 — flow-level catch
@@ -3623,6 +3767,23 @@ def _tibber_pkce_challenge(verifier: str) -> str:
 class VagConnectOptionsFlow(VwDeReauthMixin, config_entries.OptionsFlow):
     """Scan interval + S-PIN without full reconfigure."""
 
+    def _single_skoda_bound_key(self, key_map: Any) -> tuple[str, str] | None:
+        """Return the known single vehicle's effective key, if VIN-bound."""
+        if self._config_entry.data.get(CONF_BRAND) != "skoda":
+            return None
+        coord = getattr(self._config_entry, "runtime_data", None)
+        vehicles = getattr(coord, "vehicles", None)
+        if not isinstance(vehicles, dict) or len(vehicles) != 1:
+            return None
+        if not isinstance(key_map, dict):
+            return None
+        vin = str(next(iter(vehicles))).strip().upper()
+        record = key_map.get(vin)
+        key = record.get("key") if isinstance(record, dict) else None
+        if isinstance(key, str) and key.strip():
+            return vin, key.strip()
+        return None
+
     def __init__(self, config_entry: config_entries.ConfigEntry) -> None:
         self._config_entry = config_entry
         # b1/C1 — state for the optional "add vw.de read channel" sub-flow.
@@ -3644,6 +3805,13 @@ class VagConnectOptionsFlow(VwDeReauthMixin, config_entries.OptionsFlow):
         self._oobd_pending_options: dict[str, Any] = {}
         # Options stashed while the "switch to volkswagen.de only" confirm step runs.
         self._ovo_pending_options: dict[str, Any] = {}
+        # #968 — options stashed while the companion pairing step runs.
+        self._ocp_pending_options: dict[str, Any] = {}
+        # Spritmonitor.de charging log: options stashed while its two steps
+        # run, plus the token and the logbook tanks the first step read.
+        self._osm_pending_options: dict[str, Any] = {}
+        self._osm_token: str = ""
+        self._osm_targets: list[Any] = []
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
@@ -3751,6 +3919,25 @@ class VagConnectOptionsFlow(VwDeReauthMixin, config_entries.OptionsFlow):
                         continue  # unchanged
                     _off_map[_vin] = {"key": _val, "source": "manual"}
                 user_input[CONF_SKODA_OFFICIAL_KEYS] = _off_map
+            elif not _clear_official and CONF_SKODA_OFFICIAL_API_KEY in user_input:
+                # On a single-car entry the displayed field edits the key
+                # the transport uses, rather than saving a shadowed fallback.
+                data = self._config_entry.data
+                options = self._config_entry.options
+                stored = options.get(CONF_SKODA_OFFICIAL_KEYS, data.get(CONF_SKODA_OFFICIAL_KEYS))
+                bound = self._single_skoda_bound_key(stored)
+                if bound is not None:
+                    vin, old_key = bound
+                    new_key = str(user_input.pop(CONF_SKODA_OFFICIAL_API_KEY) or "").strip()
+                    fallback = options.get(
+                        CONF_SKODA_OFFICIAL_API_KEY, data.get(CONF_SKODA_OFFICIAL_API_KEY)
+                    )
+                    if fallback is not None:
+                        user_input[CONF_SKODA_OFFICIAL_API_KEY] = fallback
+                    if new_key and new_key != old_key:
+                        user_input[CONF_SKODA_OFFICIAL_KEYS] = {
+                            **stored, vin: {"key": new_key, "source": "manual"}
+                        }
             # #1357 — fold the transient read_priority_<VIN> fields into the
             # CONF_READ_PRIORITY map {VIN: mode}. The value is a plain enum that
             # always renders, so a field set (back) to "auto" DROPS that VIN's entry
@@ -3788,6 +3975,12 @@ class VagConnectOptionsFlow(VwDeReauthMixin, config_entries.OptionsFlow):
             # is applied right here for the same reason: a sub-flow further
             # down returns early, and the request must not be lost with it.
             _link_obd = bool(user_input.pop("link_obd_source", False))
+            # #968 — companion pairing action switch: popped here so it is never
+            # stored as an option, whatever else the same submit carried.
+            _do_companion_pair = bool(user_input.pop("companion_pair", False))
+            # Spritmonitor.de setup switch: popped here, before any branch can
+            # return, so it is never stored as an option.
+            _setup_spritmonitor = bool(user_input.pop("spritmonitor_setup", False))
             if user_input.pop("remove_obd_source", False) and (
                 CONF_DRIVEPULSE_LINKS in self._config_entry.data
             ):
@@ -3835,6 +4028,16 @@ class VagConnectOptionsFlow(VwDeReauthMixin, config_entries.OptionsFlow):
             if user_input.pop(CONF_SUPPLEMENTARY_TIBBER, False):
                 self._otib_pending_options = dict(user_input)
                 return await self.async_step_add_tibber()
+            # Spritmonitor.de charging log: token, then which car files its
+            # charges in which Spritmonitor vehicle. Saved when the steps finish.
+            if _setup_spritmonitor and self._spritmonitor_possible():
+                self._osm_pending_options = dict(user_input)
+                return await self.async_step_spritmonitor()
+            # #968 — pair the companion phone with the add-on from HA. The pairing
+            # code/address are collected in the sub-step and never stored.
+            if _do_companion_pair and self._companion_addon_entry():
+                self._ocp_pending_options = dict(user_input)
+                return await self.async_step_companion_pair()
             # b11 — OFF-switch for the supplementary channels. Without this a
             # channel could only ever be ADDED (the toggles above route on True),
             # so a stuck/dead/redundant supplementary kept failing every restart
@@ -3946,6 +4149,20 @@ class VagConnectOptionsFlow(VwDeReauthMixin, config_entries.OptionsFlow):
                         ),
                     ),
                 ): _STALE_HOURS_SELECTOR,
+                # #2756 (@TheCableGuy99) - seconds to poll a just-accepted
+                # lock/unlock/climate/charge command for confirmation before it is
+                # reported unconfirmed (default 30 s; a slow-waking Audi S6 needed
+                # 70-80 s). The command still returns the instant it confirms or is
+                # rejected - raising this only lengthens the wait for a silent car.
+                vol.Optional(
+                    CONF_CONFIRM_TIMEOUT_S,
+                    default=current_options.get(
+                        CONF_CONFIRM_TIMEOUT_S,
+                        current_data.get(
+                            CONF_CONFIRM_TIMEOUT_S, DEFAULT_CONFIRM_TIMEOUT_S
+                        ),
+                    ),
+                ): _CONFIRM_TIMEOUT_SELECTOR,
                 vol.Optional(
                     CONF_ENABLE_REVERSE_GEOCODING,
                     default=current_options.get(
@@ -4000,6 +4217,29 @@ class VagConnectOptionsFlow(VwDeReauthMixin, config_entries.OptionsFlow):
                     default=current_options.get(
                         CONF_KEEP_RAW_DATASETS,
                         current_data.get(CONF_KEEP_RAW_DATASETS, False),
+                    ),
+                ): _BOOL_SELECTOR,
+                # #2293 - opt-in local copies of the car pictures under
+                # /config/www/vehicles (served at /local/ without login).
+                # Default OFF; read via entry.data at setup, so a change takes
+                # effect when the entry reloads.
+                vol.Optional(
+                    CONF_CACHE_RENDER_IMAGES,
+                    default=current_options.get(
+                        CONF_CACHE_RENDER_IMAGES,
+                        current_data.get(CONF_CACHE_RENDER_IMAGES, False),
+                    ),
+                ): _BOOL_SELECTOR,
+                # #2303 - signed notices from the project as Repairs cards.
+                # Default ON; off on any entry switches them off for all
+                # entries (one feed per Home Assistant). Applied at once, no
+                # reload needed: notices.py follows Home Assistant's config
+                # entry change signal.
+                vol.Optional(
+                    CONF_SHOW_MAINTAINER_NOTICES,
+                    default=current_options.get(
+                        CONF_SHOW_MAINTAINER_NOTICES,
+                        current_data.get(CONF_SHOW_MAINTAINER_NOTICES, True),
                     ),
                 ): _BOOL_SELECTOR,
                 # v1.14.0 (#29 + #51 Facelift) — PPE/PPC Climate body.
@@ -4186,6 +4426,13 @@ class VagConnectOptionsFlow(VwDeReauthMixin, config_entries.OptionsFlow):
         # shows only while a link map exists.
         if self._obd_link_possible():
             schema[vol.Optional("link_obd_source", default=False)] = _BOOL_SELECTOR
+        # Spritmonitor.de charging log: only for the brands whose backend
+        # reports finished charging sessions with their energy.
+        if self._spritmonitor_possible():
+            schema[vol.Optional("spritmonitor_setup", default=False)] = _BOOL_SELECTOR
+        # #968 — pairing action, only for an add-on companion entry.
+        if self._companion_addon_entry():
+            schema[vol.Optional("companion_pair", default=False)] = _BOOL_SELECTOR
         if current_data.get(CONF_DRIVEPULSE_LINKS):
             schema[vol.Optional(
                 "remove_obd_source", default=False,
@@ -4218,6 +4465,7 @@ class VagConnectOptionsFlow(VwDeReauthMixin, config_entries.OptionsFlow):
         if current_data.get(CONF_BRAND) == "skoda":
             from .const import (  # noqa: PLC0415
                 CONF_SKODA_OFFICIAL_API_KEY,
+                CONF_SKODA_OFFICIAL_KEYS,
                 CONF_SKODA_OFFICIAL_MODE,
                 SKODA_OFFICIAL_MODE_DEFAULT,
                 SKODA_OFFICIAL_MODES,
@@ -4239,19 +4487,20 @@ class VagConnectOptionsFlow(VwDeReauthMixin, config_entries.OptionsFlow):
                 mode=SelectSelectorMode.DROPDOWN,
                 translation_key=CONF_SKODA_OFFICIAL_MODE,
             ))
+            _bound_key = self._single_skoda_bound_key(current_options.get(
+                CONF_SKODA_OFFICIAL_KEYS, current_data.get(CONF_SKODA_OFFICIAL_KEYS)
+            ))
+            _displayed_key = _bound_key[1] if _bound_key else current_options.get(
+                CONF_SKODA_OFFICIAL_API_KEY, current_data.get(CONF_SKODA_OFFICIAL_API_KEY, "")
+            )
             schema[vol.Optional(
-                CONF_SKODA_OFFICIAL_API_KEY,
-                default=str(current_options.get(
-                    CONF_SKODA_OFFICIAL_API_KEY,
-                    current_data.get(CONF_SKODA_OFFICIAL_API_KEY, ""),
-                )),
+                CONF_SKODA_OFFICIAL_API_KEY, default=str(_displayed_key),
             )] = _PASSWORD_SELECTOR
             # #1286 (n3roGit) — a switch to clear the stored official API key(s): the
             # manual key AND the auto-enrolled per-VIN map. Until now an auto-enrolled
             # key could not be removed from the UI. Shown only when a key is actually
             # stored. Ticking it + submitting wipes them here (a native login then
             # auto-mints a fresh one on the next update). Default off.
-            from .const import CONF_SKODA_OFFICIAL_KEYS  # noqa: PLC0415
             _has_official = bool(
                 current_options.get(
                     CONF_SKODA_OFFICIAL_API_KEY,
@@ -4766,19 +5015,28 @@ class VagConnectOptionsFlow(VwDeReauthMixin, config_entries.OptionsFlow):
         """Device ids of the DrivePulse integration in the device registry."""
         from homeassistant.helpers import device_registry as dr  # noqa: PLC0415
 
+        registry = dr.async_get(self.hass)
         ids: set[str] = set()
-        # The registry's device collection is dict-like at runtime but typed
-        # as a plain collection, hence the untyped local.
-        registry_devices: Any = dr.async_get(self.hass).devices
-        for dev in registry_devices.values():
-            if any(i[0] == "drivepulse" for i in (dev.identifiers or ())):
+        # The devices of every DrivePulse entry. Asked per entry, because newer
+        # Home Assistant deprecates both older ways: reading
+        # ``DeviceEntry.config_entries`` (breaks 2027.10.0) and using
+        # ``registry.devices`` as a mapping, ``.values()`` included (breaks
+        # 2027.9.0). async_entries_for_config_entry exists unchanged from our
+        # minimum 2026.6.0 on.
+        for ent in self.hass.config_entries.async_entries("drivepulse"):
+            for dev in dr.async_entries_for_config_entry(registry, ent.entry_id):
                 ids.add(dev.id)
-                continue
-            for eid in dev.config_entries or ():
-                ent = self.hass.config_entries.async_get_entry(eid)
-                if ent is not None and ent.domain == "drivepulse":
-                    ids.add(dev.id)
-                    break
+        # Plus any device that carries a DrivePulse identifier. Iterating
+        # ``registry.devices`` is supported on every version, but it yields
+        # device ids on 2026.6 (a mapping) and devices on newer versions (a
+        # view), hence the untyped local and the lookup for an id.
+        registry_devices: Any = registry.devices
+        for item in registry_devices:
+            device = registry.async_get(item) if isinstance(item, str) else item
+            if device is not None and any(
+                i[0] == "drivepulse" for i in (device.identifiers or ())
+            ):
+                ids.add(device.id)
         return ids
 
     def _obd_link_possible(self) -> bool:
@@ -4805,6 +5063,147 @@ class VagConnectOptionsFlow(VwDeReauthMixin, config_entries.OptionsFlow):
             if isinstance(other_links, dict) and dev_id in other_links.values():
                 return True
         return False
+
+    # ── Spritmonitor.de charging log ────────────────────────────────────────
+
+    def _spritmonitor_possible(self) -> bool:
+        """The entry's brand reports finished sessions, and it has a car."""
+        from .const import SPRITMONITOR_BRANDS  # noqa: PLC0415
+
+        if self._config_entry.data.get(CONF_BRAND) not in SPRITMONITOR_BRANDS:
+            return False
+        _coord = getattr(self._config_entry, "runtime_data", None)
+        _vehicles = getattr(_coord, "vehicles", None)
+        return isinstance(_vehicles, dict) and bool(_vehicles)
+
+    def _spritmonitor_save(self, stored: dict[str, Any] | None) -> None:
+        new_data = {**self._config_entry.data}
+        from .const import CONF_SPRITMONITOR  # noqa: PLC0415
+
+        if stored is None:
+            new_data.pop(CONF_SPRITMONITOR, None)
+        else:
+            new_data[CONF_SPRITMONITOR] = stored
+        self.hass.config_entries.async_update_entry(self._config_entry, data=new_data)
+        self.hass.async_create_task(
+            self.hass.config_entries.async_reload(self._config_entry.entry_id)
+        )
+
+    async def async_step_spritmonitor(
+        self, user_input: dict[str, Any] | None = None
+    ) -> config_entries.ConfigFlowResult:
+        """The user's Spritmonitor API token. Empty switches the log off."""
+        from homeassistant.helpers.aiohttp_client import (  # noqa: PLC0415
+            async_get_clientsession,
+        )
+
+        from . import spritmonitor as sm  # noqa: PLC0415
+        from .const import CONF_SPRITMONITOR  # noqa: PLC0415
+
+        stored = self._config_entry.data.get(CONF_SPRITMONITOR)
+        stored = stored if isinstance(stored, dict) else {}
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            token = str(user_input.get("spritmonitor_token") or "").strip()
+            if not token:
+                # No token: nothing is sent for any car of this entry.
+                self._spritmonitor_save(None)
+                return self.async_create_entry(
+                    title="", data=self._osm_pending_options
+                )
+            result, targets = await sm.async_targets(
+                async_get_clientsession(self.hass), token=token
+            )
+            if result is sm.Result.REJECTED:
+                errors["base"] = "spritmonitor_token_refused"
+            elif result is sm.Result.APP_REFUSED:
+                errors["base"] = "spritmonitor_app_refused"
+            elif result is not sm.Result.OK:
+                errors["base"] = "spritmonitor_unreachable"
+            elif not targets:
+                errors["base"] = "spritmonitor_no_tank"
+            else:
+                self._osm_token = token
+                self._osm_targets = targets
+                return await self.async_step_spritmonitor_vehicle()
+        return self.async_show_form(
+            step_id="spritmonitor",
+            data_schema=vol.Schema({
+                vol.Optional(
+                    "spritmonitor_token",
+                    default=str(stored.get("token") or ""),
+                ): _SPIN_SELECTOR,
+            }),
+            errors=errors,
+        )
+
+    async def async_step_spritmonitor_vehicle(
+        self, user_input: dict[str, Any] | None = None
+    ) -> config_entries.ConfigFlowResult:
+        """One car: whether it sends, and to which Spritmonitor vehicle.
+
+        Like the OBD link, one car per pass. Switching a car on, or moving it
+        to another Spritmonitor vehicle, starts from now: charges before that
+        are never sent.
+        """
+        from datetime import datetime, timezone  # noqa: PLC0415
+
+        from .const import CONF_SPRITMONITOR  # noqa: PLC0415
+
+        stored = self._config_entry.data.get(CONF_SPRITMONITOR)
+        stored = stored if isinstance(stored, dict) else {}
+        cars_raw = stored.get("cars")
+        cars: dict[str, Any] = dict(cars_raw) if isinstance(cars_raw, dict) else {}
+        targets = {target.key: target for target in self._osm_targets}
+        _coord = getattr(self._config_entry, "runtime_data", None)
+        _vehicles = getattr(_coord, "vehicles", None)
+        vins = [str(v) for v in _vehicles] if isinstance(_vehicles, dict) else []
+        if user_input is not None:
+            vin = str(user_input.get("vehicle", "")).strip().upper()
+            send = bool(user_input.get("spritmonitor_send", False))
+            target = targets.get(str(user_input.get("spritmonitor_vehicle", "")))
+            if vin in vins:
+                if send and target is not None:
+                    before = cars.get(vin)
+                    same = isinstance(before, dict) and (
+                        f"{before.get('vehicle')}:{before.get('tank')}" == target.key
+                    )
+                    since = (
+                        before.get("since")
+                        if same and isinstance(before, dict) and before.get("since")
+                        else datetime.now(tz=timezone.utc).isoformat()
+                    )
+                    cars[vin] = {**target.as_dict(), "since": since}
+                else:
+                    cars.pop(vin, None)
+            self._spritmonitor_save({"token": self._osm_token, "cars": cars})
+            return self.async_create_entry(title="", data=self._osm_pending_options)
+        first_vin = vins[0] if vins else ""
+        current = cars.get(first_vin) if isinstance(cars.get(first_vin), dict) else None
+        current_key = (
+            f"{current.get('vehicle')}:{current.get('tank')}" if current else ""
+        )
+        default_target = current_key if current_key in targets else next(iter(targets))
+        return self.async_show_form(
+            step_id="spritmonitor_vehicle",
+            data_schema=vol.Schema({
+                vol.Required("vehicle", default=first_vin): SelectSelector(
+                    SelectSelectorConfig(options=vins, mode=SelectSelectorMode.DROPDOWN)
+                ),
+                vol.Optional(
+                    "spritmonitor_send", default=current is not None or not cars
+                ): _BOOL_SELECTOR,
+                vol.Required(
+                    "spritmonitor_vehicle", default=default_target
+                ): SelectSelector(SelectSelectorConfig(
+                    options=[
+                        SelectOptionDict(value=key, label=target.label)
+                        for key, target in targets.items()
+                    ],
+                    mode=SelectSelectorMode.DROPDOWN,
+                )),
+            }),
+        )
 
     async def async_step_link_obd_source(
         self, user_input: dict[str, Any] | None = None
@@ -4860,6 +5259,90 @@ class VagConnectOptionsFlow(VwDeReauthMixin, config_entries.OptionsFlow):
             errors=errors,
         )
 
+    # ── #968: companion add-on pairing from Home Assistant ──────────────────
+
+    def _companion_addon_entry(self) -> bool:
+        """True for a companion entry that reaches the phone via the add-on."""
+        from .const import (  # noqa: PLC0415
+            CONF_COMPANION_USE_ADDON,
+            is_companion_entry_data,
+        )
+
+        data = self._config_entry.data
+        return bool(
+            is_companion_entry_data(data) and data.get(CONF_COMPANION_USE_ADDON)
+        )
+
+    async def async_step_companion_pair(
+        self, user_input: dict[str, Any] | None = None
+    ) -> config_entries.ConfigFlowResult:
+        """Hand a wireless-debugging pairing code to the ADB Bridge add-on.
+
+        #968 — the HA Supervisor writes the add-on's options only at start, so
+        pairing through the add-on's options needs a restart. This forwards the
+        six-digit code (and the pairing IPv4:port when the add-on knows more than
+        one endpoint) straight to the running add-on's /pair, so no restart is
+        needed. The code and address are validated locally, sent once, and NEVER
+        stored in the entry or logged; on accept the user watches the companion
+        status sensor for the outcome.
+        """
+        import asyncio  # noqa: PLC0415
+
+        from .companion.addon_transport import AddOnAdbTransport  # noqa: PLC0415
+        from .companion.transport import CompanionTransportError  # noqa: PLC0415
+        from .const import (  # noqa: PLC0415
+            CONF_ADB_HOST,
+            CONF_ADB_PORT,
+            CONF_COMPANION_ADDON_TOKEN,
+            DEFAULT_COMPANION_ADDON_PORT,
+        )
+
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            code = (user_input.get("pairing_code") or "").strip()
+            address = (user_input.get("pairing_address") or "").strip()
+            if not (code.isdigit() and len(code) == 6):
+                errors["pairing_code"] = "companion_pair_code_invalid"
+            elif address and not _valid_ipv4_port(address):
+                errors["pairing_address"] = "companion_pair_address_invalid"
+            else:
+                data = self._config_entry.data
+                host = (data.get(CONF_ADB_HOST) or "").strip()
+                port = int(data.get(CONF_ADB_PORT) or DEFAULT_COMPANION_ADDON_PORT)
+                token = data.get(CONF_COMPANION_ADDON_TOKEN) or ""
+                transport = AddOnAdbTransport(host, port, token=token)
+                try:
+                    await transport.pair(code, address)
+                except CompanionTransportError as err:
+                    # Only the exception TYPE is logged — its text can carry an
+                    # IP or serial, and the code/address never go near the log.
+                    _LOGGER.debug(
+                        "Companion pairing request failed (%s)", type(err).__name__
+                    )
+                    errors["base"] = "companion_pair_failed"
+                else:
+                    # Accepted; the add-on pairs in the background. Persist only
+                    # the settings that were in flight — never the code/address.
+                    return self.async_create_entry(
+                        title="", data=self._ocp_pending_options
+                    )
+                finally:
+                    try:
+                        await asyncio.wait_for(transport.close(), timeout=5)
+                    except Exception:  # noqa: BLE001
+                        pass
+
+        return self.async_show_form(
+            step_id="companion_pair",
+            data_schema=vol.Schema(
+                {
+                    vol.Required("pairing_code"): str,
+                    vol.Optional("pairing_address", default=""): str,
+                }
+            ),
+            errors=errors,
+        )
+
     # ── b1/C1: supplementary vw.de read-channel sub-flow ────────────────────
 
     async def async_step_add_vwde(
@@ -4871,6 +5354,15 @@ class VagConnectOptionsFlow(VwDeReauthMixin, config_entries.OptionsFlow):
         errors: dict[str, str] = {}
         if self._config_entry.data.get(CONF_BRAND) not in _VWDE_BRANDS:
             return self.async_abort(reason="not_volkswagen")
+
+        # #2684 (@JvtK8) — a failed OTP step routes back here. Its one-shot login
+        # session is already closed, so re-showing the code form would dead-end on
+        # the next submit (the connector is gone). Carry the reason onto this form
+        # and begin a fresh login, which e-mails a new code.
+        pending = getattr(self, "_ovw_otp_error", None)
+        self._ovw_otp_error = None
+        if pending and user_input is None:
+            errors["base"] = pending
 
         if user_input is not None:
             self._ovw_username = user_input[CONF_USERNAME]
@@ -4903,15 +5395,19 @@ class VagConnectOptionsFlow(VwDeReauthMixin, config_entries.OptionsFlow):
             try:
                 ok = await self._ovw_submit_otp(str(user_input.get("mfa_code", "")).strip())
             except ValueError as err:
-                errors["base"] = _map_error(str(err))
-            else:
-                if ok:
-                    return await self._ovw_finish()
-                # #1843 — the second route to the same wrong verdict. A False
-                # here means the login did not complete after the code was
-                # accepted; it still is not the password, which was checked
-                # before the code was ever sent.
-                errors["base"] = "invalid_otp"
+                # #2684 (@JvtK8) — the submit closed the one-shot session on every
+                # outcome, so this form can no longer be retried. Route the reason
+                # back to the credential step, which starts a fresh login and
+                # e-mails a new code, instead of dead-ending on a dead session.
+                self._ovw_otp_error = _map_error(str(err))
+                return await self.async_step_add_vwde()
+            if ok:
+                return await self._ovw_finish()
+            # #1843 — a False here is a login that did not complete after the
+            # code was accepted; it is not the password. Same closed session, so
+            # route back rather than re-show a form that can no longer submit.
+            self._ovw_otp_error = "invalid_otp"
+            return await self.async_step_add_vwde()
 
         return self.async_show_form(
             step_id="add_vwde_otp",

@@ -67,7 +67,8 @@
           "password": "Lösenord",
           "spin": "S-PIN",
           "country": "Region (endast Volkswagen USA/Kanada)",
-          "scan_interval": "Uppdateringsintervall"
+          "scan_interval": "Uppdateringsintervall",
+          "enable_mbb_commands": "Aktivera varaktiga tvåvägskommandon (MBB) — Car-Net Volkswagen / äldre Audi"
         }
       },
       "mfa": {
@@ -211,6 +212,17 @@
           "reauth_auth0": "Logga in via webbläsaren (rekommenderas)",
           "reauth_credentials": "Ange e-post + lösenord (endast EU Data Act-portalen)"
         }
+      },
+      "audi_headless": {
+        "title": "Logga in med {brand}",
+        "description": "Ange e-postadressen och lösenordet för ditt {brand}-konto. Inloggningen sker direkt — inget webbläsarfönster som behöver öppnas och ingen adress att klistra in. Om {brand} visar en captcha eller en extra säkerhetsskärm skickas du automatiskt vidare till inloggning i webbläsaren. Ditt lösenord används bara för den här inloggningen och sparas inte.",
+        "data": {
+          "username": "E-postadress",
+          "password": "Lösenord"
+        },
+        "data_description": {
+          "username": "E-postadressen för ditt {brand}-konto."
+        }
       }
     },
     "error": {
@@ -279,6 +291,7 @@
           "battery_nominal_kwh": "Batteriets märkkapacitet (kWh, för hälsotillstånd)",
           "fuel_tank_capacity": "Tankvolym (liter, för bränsle-%)",
           "stale_threshold_hours": "Data föråldrade efter (timmar)",
+          "confirm_timeout_s": "Tidsgräns för kommandobekräftelse (sekunder)",
           "enable_reverse_geocoding": "Omvänd geokodning (parkeringsadress)",
           "read_only_mode": "Skrivskyddat läge",
           "companion_wake_sleep": "Companion: väck skärmen för hämtning, släck efteråt",
@@ -302,6 +315,8 @@
           "abrp_api_key": "ABRP-api_key (utvecklarnyckel)",
           "abrp_user_token": "ABRP-token (per fordon)",
           "keep_raw_datasets": "Behåll rå EU Data Act-datauppsättningar (diagnostik)",
+          "cache_render_images": "Spara kopior av bilbilderna för dashboardkort (/local/vehicles)",
+          "show_maintainer_notices": "Visa meddelanden från projektet",
           "auto_utility_meters": "Skapa månadsmätare automatiskt (laddad energi, körsträcka)",
           "test_cohort": "Hjälp till att förbättra VW Group Connect (frivillig testgrupp)",
           "vwde_cred_relogin": "Volkswagen.de: logga in igen med det sparade lösenordet när webbsessionen upphör",
@@ -310,10 +325,13 @@
           "skoda_official_api_key": "Officiell Škoda API-nyckel — lägger till tillverkarens officiella API som live-datakälla (och failover)",
           "clear_skoda_official_key": "Rensa den lagrade officiella Škoda API-nyckeln (en ny skapas automatiskt om din inloggning stöder det)",
           "skoda_official_mode": "Škoda officiell API-källäge",
-          "switch_vwde_only": "Byt den här posten till enbart Volkswagen.de (kan inte ångras, endast läsning)"
+          "switch_vwde_only": "Byt den här posten till enbart Volkswagen.de (kan inte ångras, endast läsning)",
+          "spritmonitor_setup": "Ställ in laddlogg på Spritmonitor.de",
+          "companion_pair": "Parkoppla den extra telefonen med tillägget"
         },
         "data_description": {
           "stale_threshold_hours": "Hur gammal bilens egen registreringstid får bli innan \"Data föråldrade\" och portalstatusen \"Föråldrad\" slår till. Standard är 24 timmar, intervall 1 till 168. Aldrig under 8 uppdateringsintervall. Reparationsmeddelandet om föråldrade data behåller sin egen nedre gräns på 72 timmar, så ett lägre värde utlöser det inte tidigare.",
+          "confirm_timeout_s": "Hur länge det väntas på att bilen bekräftar ett kommando för låsning, upplåsning, klimat eller laddning innan det rapporteras som obekräftat. Standard är 30 sekunder, intervall 15 till 300. Kommandot återvänder fortfarande i det ögonblick bilen bekräftar eller avvisar det, och skickas aldrig om. Ett högre värde förlänger bara väntetiden för en bil som är långsam att vakna.",
           "scan_interval": "Hur ofta data hämtas (minuter). Minimum: 3.",
           "spin": "S-PIN för dörrlåsning.",
           "enable_reverse_geocoding": "Skickar parkerings-GPS till OpenStreetMap Nominatim för att hämta gata/stad. Av som standard (integritet).",
@@ -330,10 +348,13 @@
           "abrp_api_key": "En utvecklar-/partnernyckel som du registrerar hos iternio (vi levererar ingen). Identifierar integrationen. Loggas aldrig.",
           "abrp_user_token": "'Generic'-token från ABRP-appen: Inställningar -> din bil -> Live Data. Loggas aldrig.",
           "keep_raw_datasets": "Endast användbart på EU Data Act-portalkanalen. När det är på sparas de senaste råa dataset-ZIP-filerna som portalen levererar på disken (under .storage, per fordon och med en storleksgräns), så att ett felaktigt eller saknat värde kan återskapas från exakt de byte som din bil skickade. Dessa filer innehåller din GPS-position, VIN och telemetri, så det är avstängt som standard – slå bara på det vid felsökning.",
+          "cache_render_images": "Avstängt som standard. När det är på sparas kopior av bilbilderna i mappen www/vehicles i din Home Assistant, så att dina egna dashboardkort kan visa dem på /local/vehicles/. Home Assistant levererar den mappen utan inloggning, så alla som kan nå din Home Assistant kan öppna filerna. Bildentiteterna behöver inte kopiorna och fungerar oavsett. När det är av sparas inget, och kopior som den här integrationen sparat tidigare tas bort. En ändring börjar gälla när integrationen laddas om eller Home Assistant startas om.",
+          "show_maintainer_notices": "Visar meddelanden från projektet som reparationsmeddelanden, till exempel när en uppdatering åtgärdar ett inloggningsproblem. Den signerade listan hämtas från projektets GitHub-repository ungefär två gånger om dagen, efter att Home Assistant har startat och när du slår på den här inställningen, byter fordonsmärke för en post eller lägger till, tar bort, aktiverar eller inaktiverar en post. Inga data från integrationen skickas; GitHub ser din IP-adress och tidpunkten. Stänger du av det på en post är det avstängt för alla poster.",
           "auto_utility_meters": "Av som standard. När det är på skapar integrationen Home Assistant utility_meter-hjälpare som summerar din laddade energi och körsträcka per kalendermånad, en per fordon. Reglaget visas bara när en matchande källsensor redan finns. Det här är permanenta hjälpare: att stänga av det igen stoppar att nya skapas men tar inte bort de som redan skapats – ta bort dem under Inställningar → Enheter och tjänster → Hjälpare.",
           "test_cohort": "Avstängt som standard. Slå på det här så får integrationen prova experimentella avläsningar från din bil — till exempel det pågående försöket att få fram GPS-position för Volkswagen-bilar i EU — och då och då visa en avisering, som du enkelt kan stänga, där du ombeds dela en diagnostikfil så att en ny funktion kan bekräftas för just din modell. 5.2.1+: inget VIN, ingen GPS, inga tokens och ingen e-post skickas någonsin med. Det är så nya funktioner låses upp — för din bil och för alla andra som kör samma modell — och du kan stänga av det igen när du vill.",
           "vwde_cred_relogin": "Av som standard. Påverkar bara Volkswagen.de-läskanalen. När den tysta återupptagningen av sessionen misslyckas loggar integrationen in igen med lösenordet du redan har sparat i stället för att be dig lägga till kanalen på nytt. Det kan få Volkswagen att skicka högst en e-postkod var 15:e minut; om en kod krävs kan den inte anges automatiskt, och du blir ombedd att lägga till kanalen på nytt.",
-          "vweu_device_grant": "Endast Volkswagen, BETA. Lägger till tvåvägsstyrning (lås/lås upp, klimat, laddning) och live-CARIAD-avläsningar genom att du loggar in med ditt Volkswagen ID. Volkswagen utfärdar bara en 1-timmestoken här, så ditt lösenord lagras för att förnya den automatiskt — det skickas endast till Volkswagens egen inloggningsserver och skrivs aldrig till loggar eller diagnostik. Om du hellre inte vill lagra ett lösenord, använd de skrivskyddade kanalerna istället. Om du kryssar i detta öppnas inloggningssteget."
+          "vweu_device_grant": "Endast Volkswagen, BETA. Lägger till tvåvägsstyrning (lås/lås upp, klimat, laddning) och live-CARIAD-avläsningar genom att du loggar in med ditt Volkswagen ID. Volkswagen utfärdar bara en 1-timmestoken här, så ditt lösenord lagras för att förnya den automatiskt — det skickas endast till Volkswagens egen inloggningsserver och skrivs aldrig till loggar eller diagnostik. Om du hellre inte vill lagra ett lösenord, använd de skrivskyddade kanalerna istället. Om du kryssar i detta öppnas inloggningssteget.",
+          "spritmonitor_setup": "För in varje avslutad laddning som en post i ditt fordons loggbok på Spritmonitor.de. Inget skickas förrän du i nästa steg väljer ett Spritmonitor-fordon för en bil."
         }
       },
       "add_vwde": {
@@ -406,6 +427,33 @@
       "switch_vwde_only": {
         "title": "Byt till enbart Volkswagen.de",
         "description": "Den här posten läser därefter bara från volkswagen.de, med den sparade volkswagen.de-inloggningen. De andra kanalerna, till exempel EU Data Act-portalen, stängs av. Posten blir skrivskyddad: fjärrkommandon är inte längre tillgängliga. Dina bilar och entiteter förblir desamma.\n\nDet går inte att ångra här. För att gå tillbaka lägger du till portalkanalen igen eller konfigurerar posten på nytt. Det går inte att ångra här: för att gå tillbaka till EU Data Act-portalen som huvudkanal måste posten läggas till igen."
+      },
+      "spritmonitor": {
+        "title": "Laddlogg på Spritmonitor.de",
+        "description": "Ange en API-token från Spritmonitor.de (Change password → API Access Tokens → Create new token). Lämna tomt för att sluta skicka för alla bilar.\n\nSkickas för varje avslutad laddning: datum, mätarställning, energi i kWh, laddnivå vid slutet, laddningstid och AC/DC. Ingen position och inget VIN.",
+        "data": {
+          "spritmonitor_token": "API-token"
+        }
+      },
+      "spritmonitor_vehicle": {
+        "title": "Laddlogg på Spritmonitor.de: fordon",
+        "description": "Välj en bil och det Spritmonitor-fordon som dess laddningar förs in i. Sändningen börjar med nästa laddning; tidigare laddningar skickas inte. Öppna det här steget igen för en annan bil.",
+        "data": {
+          "vehicle": "Bil",
+          "spritmonitor_send": "Skicka den här bilens laddningar",
+          "spritmonitor_vehicle": "Spritmonitor-fordon"
+        },
+        "data_description": {
+          "spritmonitor_vehicle": "Endast fordon med en eltank visas. Ange fordonets batterikapacitet på Spritmonitor.de (Edit vehicle → Battery capacity), annars sparas laddningar utan laddnivå."
+        }
+      },
+      "companion_pair": {
+        "title": "Parkoppla den extra telefonen",
+        "description": "Ange den sexsiffriga parkopplingskoden från telefonens skärm för trådlös felsökning. Om tillägget ser fler än en telefon anger du även den visade parkopplingsadressen i formatet IP:port. När du har skickat kan du följa förloppet på tilläggets statussensor. Koden används en gång och sparas aldrig.",
+        "data": {
+          "pairing_code": "Parkopplingskod (sex siffror)",
+          "pairing_address": "Parkopplingsadress (IP:port, valfritt)"
+        }
       }
     },
     "error": {
@@ -430,7 +478,14 @@
       "portal_interaction_required": "EU Data Act-portalen kräver en engångsåtgärd i din webbläsare eller varumärkesapp (t.ex. godkänna villkor, bekräfta samtycke, slutföra onboarding/regionval) innan huvudlös åtkomst fungerar. Detta är INTE ett lösenordsproblem — öppna portalen en gång i en webbläsare, slutför uppmaningen och försök igen.",
       "too_many_requests": "Kontot är tillfälligt spärrat. Vänta 15 minuter.",
       "two_factor_required": "Tvåfaktorsautentisering krävs. Logga in manuellt i appen.",
-      "upstream_unavailable": "VW backend tillfälligt otillgänglig. Detta är ett serverproblem hos VW, INTE ett autentiseringsfel. Vänta 5–15 minuter och försök igen. Konfigurera INTE om integrationen."
+      "upstream_unavailable": "VW backend tillfälligt otillgänglig. Detta är ett serverproblem hos VW, INTE ett autentiseringsfel. Vänta 5–15 minuter och försök igen. Konfigurera INTE om integrationen.",
+      "spritmonitor_token_refused": "Spritmonitor.de godtog inte den här API-token.",
+      "spritmonitor_app_refused": "Spritmonitor.de avvisade den här versionen av VW Group Connect. Uppdatera integrationen.",
+      "spritmonitor_no_tank": "Ditt Spritmonitor.de-konto har inget fordon med eltank. Lägg först till fordonet där med bränslet Electricity.",
+      "spritmonitor_unreachable": "Det gick inte att nå Spritmonitor.de. Försök igen.",
+      "companion_pair_code_invalid": "Parkopplingskoden måste vara exakt sex siffror.",
+      "companion_pair_address_invalid": "Parkopplingsadressen måste vara en IPv4-adress med port, till exempel 192.168.1.9:37215.",
+      "companion_pair_failed": "Parkopplingen misslyckades. Se till att telefonens parkopplingsskärm är öppen med en ny kod, att ingen telefon redan är ansluten och att ADB Bridge-tillägget är uppdaterat. Tilläggets statussensor visar mer."
     },
     "abort": {
       "not_volkswagen": "Den här kanalen är endast tillgänglig för Volkswagen.",
@@ -699,6 +754,18 @@
       },
       "next_charging_time": {
         "name": "Nästa Laddning"
+      },
+      "eu_data_act_profile_current": {
+        "name": "Laddprofilernas strömlägen (EU Data Act)"
+      },
+      "eu_data_act_profiles": {
+        "name": "Laddprofildetaljer (EU Data Act)"
+      },
+      "eu_data_act_timer_slots": {
+        "name": "Rapporterade timers och laddningsperioder (EU Data Act)"
+      },
+      "eu_data_act_profile_soc": {
+        "name": "Rapporterade laddprofiler (EU Data Act)"
       },
       "charging_profiles_count": {
         "name": "Antal Profiler"
@@ -1206,6 +1273,15 @@
       "charge_time_display": {
         "name": "Laddtidsdetaljer"
       },
+      "eu_data_act_cruising_ranges": {
+        "name": "Rapporterade motorräckvidder (EU Data Act)"
+      },
+      "eu_data_act_plug_details": {
+        "name": "Rapporterade laddkontaktdetaljer (EU Data Act)"
+      },
+      "eu_data_act_consumption_values": {
+        "name": "Rapporterade förbrukningsvärden (EU Data Act)"
+      },
       "charging_plug1_flap_lock_state": {
         "name": "Lås laddlucka 1"
       },
@@ -1499,6 +1575,45 @@
       },
       "cyclic_trip_distance_km": {
         "name": "Avstånd sedan senaste tankning"
+      },
+      "cyclic_trip_avg_speed_kmh": {
+        "name": "Medelhastighet sedan senaste tankning"
+      },
+      "cyclic_trip_duration_min": {
+        "name": "Restid sedan senaste tankning"
+      },
+      "cyclic_trip_start_mileage_km": {
+        "name": "Mätarställning vid tankning"
+      },
+      "cyclic_trip_avg_fuel_consumption_l_100km": {
+        "name": "Genomsnittlig bränsleförbrukning sedan senaste tankning"
+      },
+      "cyclic_trip_avg_electric_consumption_kwh_100km": {
+        "name": "Genomsnittlig elförbrukning sedan senaste tankning"
+      },
+      "cyclic_trip_avg_aux_consumption_kwh_100km": {
+        "name": "Genomsnittlig tillbehörsförbrukning sedan senaste tankning"
+      },
+      "cyclic_trip_avg_gas_consumption_kg_100km": {
+        "name": "Genomsnittlig gasförbrukning sedan senaste tankning"
+      },
+      "cyclic_trip_avg_recuperation_kwh_100km": {
+        "name": "Genomsnittlig återvinning sedan senaste tankning"
+      },
+      "cyclic_trip_range_gain_km": {
+        "name": "Vunnen räckvidd sedan senaste tankning"
+      },
+      "cyclic_trip_zero_emission_km": {
+        "name": "Nollutsläppssträcka sedan senaste tankning"
+      },
+      "terminal_state": {
+        "name": "Plintstatus"
+      },
+      "terminal_15_state": {
+        "name": "Plint 15 (tändning)"
+      },
+      "terminal_s_state": {
+        "name": "Plint S (tillbehör)"
       },
       "climatisation_duration_raw": {
         "name": "Klimatiseringstid (rå)"
@@ -1895,6 +2010,19 @@
       },
       "outside_temp_sensor_status": {
         "name": "Status utetemperaturgivare"
+      },
+      "companion_addon_status": {
+        "name": "Status för ADB Bridge-tillägget",
+        "state": {
+          "connected": "Telefon ansluten",
+          "pairing": "Parkopplar",
+          "needs_address": "Kräver parkopplingsadress",
+          "pairing_failed": "Parkoppling misslyckades",
+          "starting": "Startar",
+          "adb_error": "ADB-fel",
+          "waiting_for_phone": "Väntar på en telefon",
+          "unreachable": "Tillägget kan inte nås"
+        }
       }
     },
     "binary_sensor": {
@@ -2338,6 +2466,18 @@
       "climatisation_switch": {
         "name": "Klimatisering"
       },
+      "climate_seat_fl": {
+        "name": "Vänster framsäte"
+      },
+      "climate_seat_fr": {
+        "name": "Höger framsäte"
+      },
+      "climate_seat_rl": {
+        "name": "Vänster baksäte"
+      },
+      "climate_seat_rr": {
+        "name": "Höger baksäte"
+      },
       "charging_switch": {
         "name": "Laddning"
       },
@@ -2638,7 +2778,7 @@
     },
     "terms_and_conditions": {
       "title": "Acceptera villkor — {brand}",
-      "description": "Det finns nya användarvillkor för {brand} ({username}).\n\n1. Öppna {brand}-appen\n2. Logga in och acceptera villkoren\n3. Starta om Home Assistant"
+      "description": "Du behöver godkänna villkor för {brand} ({username}). Appen och dataportalen kräver var sitt godkännande.\n\n1. Öppna {brand}-appen, logga in och godkänn villkoren som visas.\n2. Öppna dataportalen i en webbläsare, logga in med samma konto och godkänn villkoren även där. Portalen kan fortfarande be om godkännande även om appen inte längre visar något meddelande.\n3. Läs in integrationen på nytt."
     },
     "marketing_consent": {
       "title": "Samtycke krävs — {brand}",
@@ -2764,7 +2904,11 @@
     },
     "stale_data": {
       "title": "{car}: fordonsdata har inte uppdaterats på {age} h",
-      "description": "De senaste uppgifterna som din bil rapporterade samlades in för **ungefär {age} timmar sedan**, trots att integrationen fortfarande hämtar data utan problem. Det kan bero på två saker: bilen kan helt enkelt stå parkerad i viloläge (helt normalt — inget att göra), eller så har källan den läses från slutat leverera färska värden.\n\nVärdena du ser nu är de senast kända, inte de aktuella.\n\n**Om den här bilen läses via EU Data Act-portalen** (dess datakällesensor säger det) är ett utgånget dataflöde den vanliga orsaken: öppna `eu-data-act.vwgroup-datahub.com` och kontrollera att den löpande 15-minutersbegäran för *den här* bilen finns kvar. Skapa en ny bara om den är borta — en begäran som fungerar låter du vara.\n\n**Läses den via en varumärkeskanal** finns det inget att lägga till igen: då har bilen själv inte rapporterat sedan dess.\n\nVarningen försvinner automatiskt så snart ett färskare värde kommer in."
+      "description": "De senaste uppgifterna som din bil rapporterade samlades in för **ungefär {age} timmar sedan**, trots att integrationen fortfarande hämtar data utan problem. Den åldern är tidpunkten då `{field}` samlades in (källa: {source}). Det kan bero på två saker: bilen kan helt enkelt stå parkerad i viloläge (helt normalt — inget att göra), eller så har källan den läses från slutat leverera färska värden.\n\nVärdena du ser nu är de senast kända, inte de aktuella.\n\n**Om den här bilen läses via EU Data Act-portalen** (dess datakällesensor säger det) är ett utgånget dataflöde den vanliga orsaken: öppna `eu-data-act.vwgroup-datahub.com` och kontrollera att den löpande 15-minutersbegäran för *den här* bilen finns kvar. Skapa en ny bara om den är borta — en begäran som fungerar låter du vara.\n\n**Läses den via en varumärkeskanal** finns det inget att lägga till igen: då har bilen själv inte rapporterat sedan dess.\n\nVarningen försvinner automatiskt så snart ett färskare värde kommer in."
+    },
+    "stale_data_signin": {
+      "title": "{car}: fordonsdata har inte uppdaterats på {age} h",
+      "description": "De senaste uppgifterna från din bil registrerades för ungefär **{age} timmar** sedan, trots att integrationen fortfarande hämtar data utan fel. Den åldern är tidpunkten då `{field}` registrerades (källa: {source}).\n\nIntegrationen loggade senast in på ditt konto via en reservinloggning, eftersom den primära inloggningen misslyckades (HTTP-status: {status}). Värdena du ser nu är de senast kända, inte live.\n\nEn parkerad bil rapporterar inte heller något nytt, och det är normalt. Det här kan du prova: ladda om integrationsposten och kontrollera i varumärkets app om villkor eller samtycken väntar på ditt godkännande. Om inloggningen fortsätter att misslyckas, skapa ett ärende (issue) och bifoga en felsökningslogg.\n\nDen här varningen försvinner av sig själv så fort en nyare avläsning kommer in."
     },
     "historical_timeout": {
       "title": "{vin}: engångsexporten av historik slutfördes inte",
@@ -2807,6 +2951,10 @@
           "entry_gone": "Den integrationsposten finns inte längre."
         }
       }
+    },
+    "maintainer_notice": {
+      "title": "{title}",
+      "description": "{description}"
     }
   },
   "services": {

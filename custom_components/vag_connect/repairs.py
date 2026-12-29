@@ -65,9 +65,11 @@ from homeassistant.helpers.selector import (
 
 from ._vol import vol
 
+from ._channel_labels import channel_display_name
 from ._vwde_reauth import VwDeReauthMixin
 from .cariad._util import mask_email, mask_vin
 from .const import DOMAIN
+from .notices import ISSUE_PREFIX as _NOTICE_ISSUE_PREFIX
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -706,6 +708,46 @@ def clear_refresh_interval_issue(hass: HomeAssistant, entry_id: str) -> None:
 STALE_DATA_MIN_AGE_S = 72 * 3600
 
 
+# #2284 — the word shown for "HTTP status: …" when the primary sign-in failed
+# without an HTTP status (a timeout, a redirect loop). Placeholders are not
+# translated by Home Assistant, so the word is picked here by UI language.
+_SIGNIN_STATUS_UNKNOWN: dict[str, str] = {
+    "cs": "neznámý", "da": "ukendt", "de": "unbekannt", "en": "unknown",
+    "es": "desconocido", "fi": "tuntematon", "fr": "inconnu",
+    "it": "sconosciuto", "nb": "ukjent", "nl": "onbekend", "pl": "nieznany",
+    "sv": "okänt",
+}
+
+
+# #1917 — the same word after "source" in the stale-data card. It agrees with
+# the noun in front of it, which is feminine in es/fr/it/sv ("fuente", "source",
+# "fonte", "källa") and neuter in pl ("źródło"), so the status word above
+# ("desconocido", "inconnu", …) would read as a grammar slip there.
+_SOURCE_UNKNOWN: dict[str, str] = {
+    "cs": "neznámý", "da": "ukendt", "de": "unbekannt", "en": "unknown",
+    "es": "desconocida", "fi": "tuntematon", "fr": "inconnue",
+    "it": "sconosciuta", "nb": "ukjent", "nl": "onbekend", "pl": "nieznane",
+    "sv": "okänd",
+}
+
+
+def _ui_lang(hass: HomeAssistant) -> str:
+    """The UI language code without region ("de-CH" -> "de"), "en" when unset."""
+    return str(getattr(hass.config, "language", "") or "en").lower().split("-")[0]
+
+
+def _unknown_word(hass: HomeAssistant) -> str:
+    """The word for "unknown" in the UI language (English when unsupported)."""
+    return _SIGNIN_STATUS_UNKNOWN.get(_ui_lang(hass), "unknown")
+
+
+def _signin_status_text(hass: HomeAssistant, status: int | None) -> str:
+    """The HTTP status as text, or the word for "unknown" in the UI language."""
+    if isinstance(status, int) and not isinstance(status, bool):
+        return str(status)
+    return _unknown_word(hass)
+
+
 def raise_issue_stale_data(
     hass: HomeAssistant,
     entry_id: str,
@@ -714,6 +756,10 @@ def raise_issue_stale_data(
     masked_vin: str,
     age_hours: int,
     car: str | None = None,
+    signin_failed: bool = False,
+    signin_status: int | None = None,
+    basis_field: str | None = None,
+    basis_source: str | None = None,
 ) -> None:
     """Surface a car whose data has not refreshed in a long time (per-VIN).
 
@@ -729,6 +775,17 @@ def raise_issue_stale_data(
     only recognisable to someone who has gone and looked it up. Falls back to
     the masked VIN when no label is available, which is strictly what it did
     before.
+
+    #2284 (@EosReborn) — ``signin_failed`` says the primary sign-in failed and a
+    fallback is running, which the default text (parked car, lapsed portal feed)
+    does not cover. The card then names that failure and, where one is known,
+    the HTTP status. Only the integer status goes in, never an error text.
+
+    #1917 (@InfObject, who diagnosed the 82 h ``target_soc`` case) — the card
+    also says WHICH field's capture time set the age (``basis_field``) and which
+    channel supplied it (``basis_source``, a channel token shown by its friendly
+    name). Either one missing shows as the word for "unknown". The age and the
+    rule for when the repair appears are unchanged.
     """
     # #1626 — the issue id must NOT embed the raw VIN: it is dumped verbatim in
     # config-entry diagnostics (bypassing the VIN redaction) and has leaked a full
@@ -742,11 +799,21 @@ def raise_issue_stale_data(
         is_fixable=False,
         is_persistent=False,
         severity=ir.IssueSeverity.WARNING,
-        translation_key="stale_data",
+        translation_key="stale_data_signin" if signin_failed else "stale_data",
         translation_placeholders={
             "car": car or masked_vin,
             "vin": masked_vin,
             "age": str(age_hours),
+            "field": basis_field or _unknown_word(hass),
+            "source": (
+                channel_display_name(basis_source.strip())
+                if isinstance(basis_source, str) and basis_source.strip()
+                else _SOURCE_UNKNOWN.get(_ui_lang(hass), "unknown")
+            ),
+            **(
+                {"status": _signin_status_text(hass, signin_status)}
+                if signin_failed else {}
+            ),
         },
         # learn_more_url belongs on the issue, NOT in the translations schema
         # (Hassfest rejects it there).
@@ -910,6 +977,11 @@ def sweep_legacy_raw_vin_issues(
         domain, issue_id = key
         if domain != DOMAIN or not isinstance(issue_id, str):
             continue
+        # #2303 — a notice id may be 17 digits (a time stamp, say), which the
+        # alphabet check takes for a VIN. Deleting that card at every setup
+        # would forget the user's dismissal; notices.py owns those cards.
+        if issue_id.startswith(_NOTICE_ISSUE_PREFIX):
+            continue
         if _looks_like_raw_vin(issue_id.rpartition("_")[2]):
             ir.async_delete_issue(hass, DOMAIN, issue_id)
 
@@ -941,10 +1013,23 @@ class _AuthRepairFlow(RepairsFlow):
             )
         # User confirmed — kick off the matching config_flow step
         flow_step = _FIXABLE_REASONS.get(self._reason, "reauth")
-        await self.hass.config_entries.flow.async_init(
-            DOMAIN,
-            context={"source": flow_step, "entry_id": self._entry_id},
-        )
+        entry = self.hass.config_entries.async_get_entry(self._entry_id)
+        if entry is None:
+            # #2304 - the entry was removed and its sign-in notice outlived it.
+            # Finishing the repair, not aborting it, is what makes Home
+            # Assistant delete the notice; an abort would leave it in place,
+            # with a reason that no string of these notices translates.
+            return self.async_create_entry(data={})
+        if flow_step == "reauth":
+            # #2304 - Home Assistant's own way to start a reauth: it starts none
+            # while a reauth or reconfigure of this entry is already open, so a
+            # second click does not stack a second sign-in form.
+            entry.async_start_reauth(self.hass)
+        else:
+            await self.hass.config_entries.flow.async_init(
+                DOMAIN,
+                context={"source": flow_step, "entry_id": self._entry_id},
+            )
         return self.async_create_entry(title="", data={})
 
 
@@ -1002,6 +1087,13 @@ class _SupplementaryReauthRepairFlow(VwDeReauthMixin, RepairsFlow):
         self._config_entry = entry
 
         errors: dict[str, str] = {}
+        # #2684 (@JvtK8) — a failed OTP step routes back here; its one-shot session
+        # is closed, so re-showing the code form would dead-end. Carry the reason
+        # and begin a fresh login, which e-mails a new code.
+        pending = getattr(self, "_ovw_otp_error", None)
+        self._ovw_otp_error = None
+        if pending and user_input is None:
+            errors["base"] = pending
         if user_input is not None:
             self._ovw_username = str(user_input.get(CONF_USERNAME, ""))
             try:
@@ -1038,14 +1130,17 @@ class _SupplementaryReauthRepairFlow(VwDeReauthMixin, RepairsFlow):
                     str(user_input.get("mfa_code", "")).strip()
                 )
             except ValueError as err:
-                errors["base"] = str(err) or "cannot_connect"
-            else:
-                if ok:
-                    return await self._async_resolve()
-                # #2158 — the same verdict #1843 removed from the options dialog:
-                # a False here means the login did not complete after the code
-                # step; the password was checked before the code was ever sent.
-                errors["base"] = "invalid_otp"
+                # #2684 (@JvtK8) — the submit closed the one-shot session, so this
+                # form cannot be retried. Route the reason back to the credential
+                # step, which starts a fresh login and e-mails a new code.
+                self._ovw_otp_error = str(err) or "cannot_connect"
+                return await self.async_step_credentials()
+            if ok:
+                return await self._async_resolve()
+            # #2158 — a False here is a login that did not complete after the
+            # code step; not the password. Same closed session, so route back.
+            self._ovw_otp_error = "invalid_otp"
+            return await self.async_step_credentials()
 
         return self.async_show_form(
             step_id="otp",

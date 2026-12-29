@@ -19,7 +19,8 @@
           "password": "Salasana",
           "spin": "S-PIN",
           "country": "Alue (vain Volkswagen US/Kanada)",
-          "scan_interval": "Päivitysväli"
+          "scan_interval": "Päivitysväli",
+          "enable_mbb_commands": "Ota käyttöön pysyvät kaksisuuntaiset komennot (MBB) — Car-Net Volkswagen / vanhat Audit"
         }
       },
       "mfa": {
@@ -211,6 +212,17 @@
           "reauth_auth0": "Kirjaudu selaimessa (suositus)",
           "reauth_credentials": "Syötä sähköposti + salasana (vain EU Data Act -portaali)"
         }
+      },
+      "audi_headless": {
+        "title": "Kirjaudu sisään tunnuksella {brand}",
+        "description": "Anna {brand}-tilisi sähköpostiosoite ja salasana. Kirjautuminen tapahtuu suoraan — selainikkunaa ei tarvitse avata eikä osoitetta liittää mihinkään. Jos {brand} näyttää captchan tai ylimääräisen suojausvaiheen, sinut ohjataan automaattisesti selaimessa tapahtuvaan kirjautumiseen. Salasanaa käytetään vain tähän kirjautumiseen, eikä sitä tallenneta.",
+        "data": {
+          "username": "Sähköpostiosoite",
+          "password": "Salasana"
+        },
+        "data_description": {
+          "username": "{brand}-tilisi sähköpostiosoite."
+        }
       }
     },
     "error": {
@@ -279,6 +291,7 @@
           "battery_nominal_kwh": "Akun nimelliskapasiteetti (kWh, SoH-laskentaan)",
           "fuel_tank_capacity": "Polttoainesäiliön tilavuus (litraa, polttoaine-%)",
           "stale_threshold_hours": "Tiedot vanhentuneet (tuntia)",
+          "confirm_timeout_s": "Komennon vahvistuksen aikakatkaisu (sekuntia)",
           "enable_reverse_geocoding": "Käänteinen geokoodaus (pysäköintiosoite)",
           "read_only_mode": "Vain luku -tila",
           "companion_wake_sleep": "Companion: herätä näyttö kyselyn ajaksi, nukuta sen jälkeen",
@@ -302,6 +315,8 @@
           "abrp_api_key": "ABRP api_key (kehittäjäavain)",
           "abrp_user_token": "ABRP-tunniste (ajoneuvokohtainen)",
           "keep_raw_datasets": "Säilytä EU Data Act -raakadatajoukot (diagnostiikka)",
+          "cache_render_images": "Tallenna kopiot auton kuvista kojelautakortteja varten (/local/vehicles)",
+          "show_maintainer_notices": "Näytä projektin tiedotteet",
           "auto_utility_meters": "Luo kuukausimittarit automaattisesti (ladattu energia, kilometrit)",
           "test_cohort": "Auta parantamaan VW Group Connectia (vapaaehtoinen testiryhmä)",
           "vwde_cred_relogin": "Volkswagen.de: kirjaudu uudelleen tallennetulla salasanalla, kun verkkoistunto vanhenee",
@@ -310,10 +325,13 @@
           "skoda_official_api_key": "Virallinen Škoda-API-avain — lisää valmistajan virallisen API:n live-tietolähteeksi (ja vikasietona)",
           "clear_skoda_official_key": "Tyhjennä tallennettu virallinen Škoda-API-avain (uusi luodaan automaattisesti, jos kirjautumisesi tukee sitä)",
           "skoda_official_mode": "Škodan virallisen API:n lähdetila",
-          "switch_vwde_only": "Vaihda tämä merkintä vain Volkswagen.de:hen (ei peruttavissa, vain luku)"
+          "switch_vwde_only": "Vaihda tämä merkintä vain Volkswagen.de:hen (ei peruttavissa, vain luku)",
+          "spritmonitor_setup": "Ota Spritmonitor.de-latausloki käyttöön",
+          "companion_pair": "Parita apupuhelin lisäosan kanssa"
         },
         "data_description": {
           "stale_threshold_hours": "Kuinka vanha auton oma tallennusaika saa olla, ennen kuin \"Tiedot vanhentuneet\" ja portaalin tila \"Vanhentunut\" kytkeytyvät päälle. Oletus on 24 tuntia, vaihteluväli 1–168. Ei koskaan alle 8 päivitysvälin. Vanhentuneiden tietojen korjausilmoitus säilyttää oman 72 tunnin alarajansa, joten pienempi arvo ei laukaise sitä aiemmin.",
+          "confirm_timeout_s": "Kuinka kauan odotetaan, että auto vahvistaa lukitus-, avaus-, ilmastointi- tai latauskomennon, ennen kuin se ilmoitetaan vahvistamattomaksi. Oletus on 30 sekuntia, vaihteluväli 15–300. Komento palaa edelleen heti, kun auto vahvistaa tai hylkää sen, eikä sitä lähetetä koskaan uudelleen. Suurempi arvo vain pidentää odotusta autolla, joka herää hitaasti.",
           "scan_interval": "Kuinka usein tietoja haetaan (minuutteja). Vähintään: 3.",
           "spin": "S-PIN ovien lukitsemiseen. Sovellus → Turvallisuus → S-PIN.",
           "enable_reverse_geocoding": "Lähettää pysäköinnin GPS-sijainnin OpenStreetMap Nominatimille kadun/kaupungin selvittämiseksi. Oletuksena pois päältä yksityisyyden vuoksi.",
@@ -330,10 +348,13 @@
           "abrp_api_key": "Kehittäjä-/kumppaniavain, jonka rekisteröit iterniolla (emme toimita sellaista). Tunnistaa integraation. Ei koskaan lokiin.",
           "abrp_user_token": "'Generic'-tunniste ABRP-sovelluksesta: Asetukset -> autosi -> Live Data. Ei koskaan lokiin.",
           "keep_raw_datasets": "Hyödyllinen vain EU Data Act -portaalikanavalla. Kun käytössä, portaalin toimittamat viimeisimmät raa'at datajoukko-ZIP-tiedostot säilytetään levyllä (.storage-kansiossa, ajoneuvokohtaisesti ja kokorajoitettuna), jotta väärä tai puuttuva arvo voidaan toistaa juuri niistä tavuista, jotka autosi lähetti. Nämä tiedostot sisältävät GPS-sijaintisi, VIN-numerosi ja telemetriasi, joten oletuksena se on pois päältä – ota se käyttöön vain vianmäärityksen ajaksi.",
+          "cache_render_images": "Oletuksena pois päältä. Kun käytössä, auton kuvista tallennetaan kopiot Home Assistantisi kansioon www/vehicles, jotta omat kojelautakorttisi voivat näyttää ne osoitteessa /local/vehicles/. Home Assistant tarjoaa kyseisen kansion ilman kirjautumista, joten kuka tahansa, joka pääsee Home Assistantiisi, voi avata nämä tiedostot. Kuvaentiteetit eivät tarvitse kopioita ja toimivat kummassakin tapauksessa. Kun pois päältä, mitään ei tallenneta ja tämän integraation aiemmin tallentamat kopiot poistetaan. Muutos tulee voimaan, kun integraatio ladataan uudelleen tai Home Assistant käynnistetään uudelleen.",
+          "show_maintainer_notices": "Näyttää projektin tiedotteet korjausilmoituksina, esimerkiksi kun päivitys korjaa toimimattoman kirjautumisen. Allekirjoitettu lista haetaan projektin GitHub-repositoriosta noin kaksi kertaa päivässä, Home Assistantin käynnistyttyä sekä silloin, kun otat tämän asetuksen käyttöön, kun vaihdat merkinnän ajoneuvon merkin tai kun merkintä lisätään, poistetaan, otetaan käyttöön tai poistetaan käytöstä. Integraatio ei lähetä mitään tietoja; GitHub näkee IP-osoitteesi ja ajankohdan. Jos poistat tämän käytöstä yhdessäkin merkinnässä, se on pois käytöstä kaikissa merkinnöissä.",
           "auto_utility_meters": "Oletuksena pois päältä. Kun tämä on käytössä, integraatio luo Home Assistant utility_meter -avustajat, jotka laskevat ladatun energian ja kilometrit kalenterikuukautta kohden, yhden ajoneuvoa kohti. Valitsin näkyy vain, kun vastaava lähdesensori on jo olemassa. Nämä ovat pysyviä avustajia: tämän poistaminen käytöstä estää uusien luomisen, mutta ei poista jo luotuja – poista ne kohdasta Asetukset → Laitteet ja palvelut → Avustajat.",
           "test_cohort": "Oletuksena pois päältä. Kun otat tämän käyttöön, integraatio saa tehdä autoosi kokeellisia lukupyyntöjä — kuten parhaillaan käynnissä olevaa yritystä hakea GPS-sijainti Volkswagenin EU-autoille — ja näyttää silloin tällöin suljettavan ilmoituksen, jossa sinua pyydetään jakamaan diagnostiikkatiedosto, jotta uusi ominaisuus voidaan varmistaa juuri sinun automallillesi. 5.2.1+: mukana ei koskaan ole VIN-tunnusta, GPS-sijaintia, tokeneita eikä sähköpostia. Juuri näin uudet ominaisuudet avautuvat sekä sinun autoosi että kaikille muille samaa mallia ajaville, ja voit halutessasi kytkeä sen milloin tahansa takaisin pois päältä.",
           "vwde_cred_relogin": "Oletuksena pois päältä. Vaikuttaa vain Volkswagen.de-lukukanavaan. Kun istunnon hiljainen jatkaminen epäonnistuu, integraatio kirjautuu uudelleen jo tallentamallasi salasanalla sen sijaan, että pyytäisi lisäämään kanavan uudelleen. Tämä voi saada Volkswagenin lähettämään enintään yhden sähköpostikoodin 15 minuutin välein; jos koodia vaaditaan, sitä ei voi syöttää automaattisesti, ja sinua pyydetään lisäämään kanava uudelleen.",
-          "vweu_device_grant": "Vain Volkswagen, BETA. Lisää kaksisuuntaisen ohjauksen (lukitus/avaus, ilmastointi, lataus) ja live-CARIAD-lukemat kirjautumalla Volkswagen ID -tunnuksellasi. Volkswagen myöntää tätä kautta vain 1 tunnin tunnisteen, joten salasanasi tallennetaan sen automaattista uusimista varten — se lähetetään vain Volkswagenin omalle kirjautumispalvelimelle eikä sitä koskaan kirjata lokeihin tai diagnostiikkaan. Jos et halua tallentaa salasanaa, käytä sen sijaan vain luku -kanavia. Tämän rastittaminen avaa kirjautumisvaiheen."
+          "vweu_device_grant": "Vain Volkswagen, BETA. Lisää kaksisuuntaisen ohjauksen (lukitus/avaus, ilmastointi, lataus) ja live-CARIAD-lukemat kirjautumalla Volkswagen ID -tunnuksellasi. Volkswagen myöntää tätä kautta vain 1 tunnin tunnisteen, joten salasanasi tallennetaan sen automaattista uusimista varten — se lähetetään vain Volkswagenin omalle kirjautumispalvelimelle eikä sitä koskaan kirjata lokeihin tai diagnostiikkaan. Jos et halua tallentaa salasanaa, käytä sen sijaan vain luku -kanavia. Tämän rastittaminen avaa kirjautumisvaiheen.",
+          "spritmonitor_setup": "Kirjaa jokaisen päättyneen latauksen merkinnäksi ajoneuvosi lokiin Spritmonitor.de-palvelussa. Mitään ei lähetetä, ennen kuin valitset seuraavissa vaiheissa autolle Spritmonitor-ajoneuvon."
         }
       },
       "add_vwde": {
@@ -406,6 +427,33 @@
       "switch_vwde_only": {
         "title": "Vaihda vain Volkswagen.de:hen",
         "description": "Tämä merkintä lukee jatkossa vain volkswagen.de:stä tallennetulla volkswagen.de-kirjautumisella. Muut kanavat, kuten EU Data Act -portaali, kytketään pois. Merkintä muuttuu vain luku -tilaan: etäkomennot eivät ole enää käytettävissä. Autot ja entiteetit pysyvät ennallaan.\n\nTätä ei voi perua täällä. Palataksesi lisää portaalikanava uudelleen tai ota merkintä uudelleen käyttöön. Tätä ei voi perua täällä: jos haluat palata EU Data Act -portaaliin pääkanavana, merkintä on lisättävä uudelleen."
+      },
+      "spritmonitor": {
+        "title": "Spritmonitor.de-latausloki",
+        "description": "Anna Spritmonitor.de-palvelun API-tunniste (Change password → API Access Tokens → Create new token). Jätä tyhjäksi, jos haluat lopettaa lähettämisen kaikilta autoilta.\n\nJokaisesta päättyneestä latauksesta lähetetään: päivämäärä, matkamittarin lukema, energia kWh:na, varaustaso lopussa, latauksen kesto ja AC/DC. Ei sijaintia eikä VIN-tunnusta.",
+        "data": {
+          "spritmonitor_token": "API-tunniste"
+        }
+      },
+      "spritmonitor_vehicle": {
+        "title": "Spritmonitor.de-latausloki: ajoneuvo",
+        "description": "Valitse auto ja Spritmonitor-ajoneuvo, johon sen lataukset kirjataan. Lähetys alkaa seuraavasta latauksesta; aiempia latauksia ei lähetetä. Avaa tämä vaihe uudelleen toista autoa varten.",
+        "data": {
+          "vehicle": "Auto",
+          "spritmonitor_send": "Lähetä tämän auton lataukset",
+          "spritmonitor_vehicle": "Spritmonitor-ajoneuvo"
+        },
+        "data_description": {
+          "spritmonitor_vehicle": "Vain ajoneuvot, joilla on sähkösäiliö, näytetään. Aseta ajoneuvon akun kapasiteetti Spritmonitor.de-palvelussa (Edit vehicle → Battery capacity), muuten lataukset tallennetaan ilman varaustasoa."
+        }
+      },
+      "companion_pair": {
+        "title": "Apupuhelimen paritus",
+        "description": "Anna kuusinumeroinen parituskoodi puhelimen langattoman virheenkorjauksen näytöltä. Jos lisäosa näkee useamman kuin yhden puhelimen, anna myös näytetty paritusosoite muodossa IP:portti. Lähetyksen jälkeen voit seurata etenemistä lisäosan tila-anturista. Koodia käytetään kerran, eikä sitä koskaan tallenneta.",
+        "data": {
+          "pairing_code": "Parituskoodi (kuusi numeroa)",
+          "pairing_address": "Paritusosoite (IP:portti, valinnainen)"
+        }
       }
     },
     "error": {
@@ -430,7 +478,14 @@
       "portal_interaction_required": "EU Data Act -portaali vaatii kertaluonteisen toimenpiteen selaimessasi tai merkin sovelluksessa (esim. käyttöehtojen hyväksyminen, suostumuksen vahvistaminen, käyttöönoton/alueen valinnan viimeistely) ennen kuin selaimeton pääsy toimii. Tämä EI ole väärän salasanan ongelma — avaa portaali kerran selaimessa, suorita kehote loppuun ja yritä sitten uudelleen.",
       "too_many_requests": "Tili tilapäisesti jäädytetty (liikaa kirjautumisyrityksiä). Odota 15 minuuttia.",
       "two_factor_required": "Kaksivaiheinen todennus vaaditaan. Kirjaudu manuaalisesti sovellukseen ja vahvista sähköpostikoodi.",
-      "upstream_unavailable": "VW-taustajärjestelmä tilapäisesti tavoittamattomissa. Tämä on palvelinpuolen ongelma VW:llä, EI kirjautumistieto-ongelma. Odota 5–15 minuuttia ja yritä uudelleen. ÄLÄ määritä integraatiota uudelleen."
+      "upstream_unavailable": "VW-taustajärjestelmä tilapäisesti tavoittamattomissa. Tämä on palvelinpuolen ongelma VW:llä, EI kirjautumistieto-ongelma. Odota 5–15 minuuttia ja yritä uudelleen. ÄLÄ määritä integraatiota uudelleen.",
+      "spritmonitor_token_refused": "Spritmonitor.de ei hyväksynyt tätä API-tunnistetta.",
+      "spritmonitor_app_refused": "Spritmonitor.de hylkäsi tämän VW Group Connect -version. Päivitä integraatio.",
+      "spritmonitor_no_tank": "Spritmonitor.de-tililläsi ei ole ajoneuvoa, jolla on sähkösäiliö. Lisää ajoneuvo ensin polttoaineella Electricity.",
+      "spritmonitor_unreachable": "Spritmonitor.de-palveluun ei saatu yhteyttä. Yritä uudelleen.",
+      "companion_pair_code_invalid": "Parituskoodissa on oltava täsmälleen kuusi numeroa.",
+      "companion_pair_address_invalid": "Paritusosoitteen on oltava IPv4-osoite ja portti, esimerkiksi 192.168.1.9:37215.",
+      "companion_pair_failed": "Paritus epäonnistui. Varmista, että puhelimen paritusnäyttö on auki uudella koodilla, ettei puhelinta ole jo yhdistetty ja että ADB Bridge -lisäosa on ajan tasalla. Lisäosan tila-anturi näyttää lisätietoja."
     },
     "abort": {
       "not_volkswagen": "Tämä kanava on käytettävissä vain Volkswagenille.",
@@ -705,6 +760,18 @@
       },
       "next_charging_time": {
         "name": "Seuraava latausaika"
+      },
+      "eu_data_act_profile_current": {
+        "name": "Latausprofiilien virtatilat (EU Data Act)"
+      },
+      "eu_data_act_profiles": {
+        "name": "Latausprofiilien tiedot (EU Data Act)"
+      },
+      "eu_data_act_timer_slots": {
+        "name": "Ilmoitetut ajastimet ja latausajat (EU Data Act)"
+      },
+      "eu_data_act_profile_soc": {
+        "name": "Ilmoitetut latausprofiilit (EU Data Act)"
       },
       "charging_profiles_count": {
         "name": "Latausprofiilien määrä"
@@ -1206,6 +1273,15 @@
       "charge_time_display": {
         "name": "Latausajan tiedot"
       },
+      "eu_data_act_cruising_ranges": {
+        "name": "Ilmoitetut moottorien toimintamatkat (EU Data Act)"
+      },
+      "eu_data_act_plug_details": {
+        "name": "Ilmoitetut latausliittimen tiedot (EU Data Act)"
+      },
+      "eu_data_act_consumption_values": {
+        "name": "Ilmoitetut kulutusarvot (EU Data Act)"
+      },
       "charging_plug1_flap_lock_state": {
         "name": "Latausportin 1 luukun lukitus"
       },
@@ -1499,6 +1575,45 @@
       },
       "cyclic_trip_distance_km": {
         "name": "Matka viime tankkauksesta"
+      },
+      "cyclic_trip_avg_speed_kmh": {
+        "name": "Keskinopeus viime tankkauksesta"
+      },
+      "cyclic_trip_duration_min": {
+        "name": "Ajoaika viime tankkauksesta"
+      },
+      "cyclic_trip_start_mileage_km": {
+        "name": "Matkamittari tankattaessa"
+      },
+      "cyclic_trip_avg_fuel_consumption_l_100km": {
+        "name": "Keskimääräinen polttoaineenkulutus viime tankkauksesta"
+      },
+      "cyclic_trip_avg_electric_consumption_kwh_100km": {
+        "name": "Keskimääräinen sähkönkulutus viime tankkauksesta"
+      },
+      "cyclic_trip_avg_aux_consumption_kwh_100km": {
+        "name": "Keskimääräinen lisäkulutus viime tankkauksesta"
+      },
+      "cyclic_trip_avg_gas_consumption_kg_100km": {
+        "name": "Keskimääräinen kaasunkulutus viime tankkauksesta"
+      },
+      "cyclic_trip_avg_recuperation_kwh_100km": {
+        "name": "Keskimääräinen talteenotto viime tankkauksesta"
+      },
+      "cyclic_trip_range_gain_km": {
+        "name": "Toimintamatkan lisäys viime tankkauksesta"
+      },
+      "cyclic_trip_zero_emission_km": {
+        "name": "Päästötön matka viime tankkauksesta"
+      },
+      "terminal_state": {
+        "name": "Liittimen tila"
+      },
+      "terminal_15_state": {
+        "name": "Liitin 15 (sytytysvirta)"
+      },
+      "terminal_s_state": {
+        "name": "Liitin S (lisälaitteet)"
       },
       "climatisation_duration_raw": {
         "name": "Ilmastoinnin kesto (raaka)"
@@ -1895,6 +2010,19 @@
       },
       "outside_temp_sensor_status": {
         "name": "Ulkolämpötila-anturin tila"
+      },
+      "companion_addon_status": {
+        "name": "ADB Bridge -lisäosan tila",
+        "state": {
+          "connected": "Puhelin yhdistetty",
+          "pairing": "Paritetaan",
+          "needs_address": "Vaatii paritusosoitteen",
+          "pairing_failed": "Paritus epäonnistui",
+          "starting": "Käynnistyy",
+          "adb_error": "ADB-virhe",
+          "waiting_for_phone": "Odottaa puhelinta",
+          "unreachable": "Lisäosaa ei tavoiteta"
+        }
       }
     },
     "binary_sensor": {
@@ -2338,6 +2466,18 @@
       "climatisation_switch": {
         "name": "Ilmastointi"
       },
+      "climate_seat_fl": {
+        "name": "Etuvasen istuin"
+      },
+      "climate_seat_fr": {
+        "name": "Etuoikea istuin"
+      },
+      "climate_seat_rl": {
+        "name": "Takavasen istuin"
+      },
+      "climate_seat_rr": {
+        "name": "Takaoikea istuin"
+      },
       "charging_switch": {
         "name": "Lataus"
       },
@@ -2638,7 +2778,7 @@
     },
     "terms_and_conditions": {
       "title": "Hyväksy käyttöehdot — {brand}",
-      "description": "{brand}:lle ({username}) on uudet käyttöehdot.\n\n1. Avaa {brand}-sovellus\n2. Kirjaudu sisään ja hyväksy ehdot\n3. Käynnistä Home Assistant uudelleen"
+      "description": "Tilillä {username} ({brand}) on hyväksyttäviä käyttöehtoja. Ehdot hyväksytään erikseen sovelluksessa ja tietoportaalissa.\n\n1. Avaa {brand}-sovellus, kirjaudu sisään ja hyväksy siinä näkyvät ehdot.\n2. Avaa tietoportaali selaimessa, kirjaudu sisään samalla tilillä ja hyväksy ehdot myös siellä. Portaali voi pyytää hyväksyntää, vaikka sovelluksessa ei enää näkyisi ilmoitusta.\n3. Lataa integraatio uudelleen."
     },
     "marketing_consent": {
       "title": "Suostumus vaaditaan — {brand}",
@@ -2764,7 +2904,11 @@
     },
     "stale_data": {
       "title": "{car}: ajoneuvon tiedot eivät ole päivittyneet {age} tuntiin",
-      "description": "Auton viimeksi raportoimat tiedot kerättiin noin **{age} tuntia sitten**, vaikka integraatio hakee tietoja edelleen onnistuneesti. Tähän voi olla kaksi syytä: auto voi yksinkertaisesti olla pysäköitynä ja lepotilassa (normaalia — ei tarvitse tehdä mitään), tai lähde, josta sitä luetaan, ei enää toimita tuoreita lukemia.\n\nNäkemäsi arvot ovat viimeksi tunnetut, eivät nykyiset.\n\n**Jos tätä autoa luetaan EU Data Act -portaalin kautta** (tietolähdeanturi kertoo sen), tavallisin syy on vanhentunut tietovirta: avaa `eu-data-act.vwgroup-datahub.com` ja tarkista, että *tämän* auton jatkuva 15 minuutin pyyntö on yhä olemassa. Luo uusi vain, jos se on kadonnut — toimivaa pyyntöä ei kannata koskea.\n\n**Jos sitä luetaan merkkikanavan kautta**, mitään ei ole lisättäväksi uudelleen: auto itse ei ole raportoinut sen jälkeen.\n\nTämä varoitus poistuu automaattisesti heti, kun tuoreempi lukema saapuu."
+      "description": "Auton viimeksi raportoimat tiedot kerättiin noin **{age} tuntia sitten**, vaikka integraatio hakee tietoja edelleen onnistuneesti. Tämä ikä on arvon `{field}` keruuhetki (lähde: {source}). Tähän voi olla kaksi syytä: auto voi yksinkertaisesti olla pysäköitynä ja lepotilassa (normaalia — ei tarvitse tehdä mitään), tai lähde, josta sitä luetaan, ei enää toimita tuoreita lukemia.\n\nNäkemäsi arvot ovat viimeksi tunnetut, eivät nykyiset.\n\n**Jos tätä autoa luetaan EU Data Act -portaalin kautta** (tietolähdeanturi kertoo sen), tavallisin syy on vanhentunut tietovirta: avaa `eu-data-act.vwgroup-datahub.com` ja tarkista, että *tämän* auton jatkuva 15 minuutin pyyntö on yhä olemassa. Luo uusi vain, jos se on kadonnut — toimivaa pyyntöä ei kannata koskea.\n\n**Jos sitä luetaan merkkikanavan kautta**, mitään ei ole lisättäväksi uudelleen: auto itse ei ole raportoinut sen jälkeen.\n\nTämä varoitus poistuu automaattisesti heti, kun tuoreempi lukema saapuu."
+    },
+    "stale_data_signin": {
+      "title": "{car}: ajoneuvon tiedot eivät ole päivittyneet {age} tuntiin",
+      "description": "Autosi viimeisimmät tiedot tallennettiin noin **{age} tuntia** sitten, vaikka integraatio hakee tietoja edelleen onnistuneesti. Tämä ikä on arvon `{field}` tallennushetki (lähde: {source}).\n\nIntegraatio kirjautui viimeksi tilillesi varakirjautumisen kautta, koska ensisijainen kirjautuminen epäonnistui (HTTP-tila: {status}). Näkemäsi arvot ovat viimeksi tiedetyt, eivät reaaliaikaisia.\n\nPysäköity auto ei myöskään raportoi mitään uutta, ja se on normaalia. Voit kokeilla näitä: lataa integraation merkintä uudelleen ja tarkista merkin sovelluksesta, odottavatko käyttöehdot tai suostumukset hyväksyntääsi. Jos kirjautuminen epäonnistuu jatkuvasti, avaa issue ja liitä mukaan virheenkorjausloki.\n\nTämä varoitus poistuu itsestään heti, kun uudempi lukema saapuu."
     },
     "historical_timeout": {
       "title": "{vin}: kertaluonteinen historiatietojen vienti ei valmistunut",
@@ -2807,6 +2951,10 @@
           "entry_gone": "Kyseistä integraatiomerkintää ei enää ole."
         }
       }
+    },
+    "maintainer_notice": {
+      "title": "{title}",
+      "description": "{description}"
     }
   },
   "services": {

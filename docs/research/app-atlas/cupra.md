@@ -1,7 +1,7 @@
 # App Atlas — CUPRA
 
 > **Auto-generated** by `.github/workflows/app-atlas-builder.yml` ·
-> Last refreshed: 2026-11-25
+> Last refreshed: 2026-12-15
 
 ## Identity
 
@@ -21,9 +21,9 @@
 
 | | |
 |---|---|
-| Latest version-name | `3.0.2` |
+| Latest version-name | `3.1.1` |
 | Source that responded | `google_play` |
-| Previously cached version | `3.0.2` |
+| Previously cached version | `3.1.1` |
 | Changed since last run? | No |
 
 

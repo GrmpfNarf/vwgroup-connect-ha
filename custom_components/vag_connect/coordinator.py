@@ -57,6 +57,7 @@ from .const import (
 )
 from homeassistant.helpers import device_registry as dr
 from .cariad._channel_merge import (
+    _BATCH_SOURCES,
     _HELD_PUSH_SOURCES,
     is_held_source,
     never_counts_as_live,
@@ -418,12 +419,154 @@ def _has_live_contributor(data: dict[str, Any]) -> bool:
     )
 
 
+def _last_seen_is_live_clock(data: dict[str, Any]) -> bool:
+    """True when ``last_seen_at`` is a live channel's clock rather than a batch one.
+
+    #1917 (@tdrieshof, @InfObject) — the merge records which channel supplied
+    the newest ``last_seen_at`` (``field_sources["last_seen_at"]``), so that is
+    the evidence to ask. The set of contributors is only a proxy: a live channel
+    that sent nothing but master data (a model name) made it say "live" while
+    the clock still came from the EU Data Act portal.
+
+    A usable owner (a non-blank string) decides: live unless it is a batch
+    source, a held push source or a gap-fill-only source. With no usable owner
+    (an old cache entry, a damaged value) it falls back to the contributor
+    proxy, which is the behaviour from before the owner was consulted.
+    """
+    owners = data.get("field_sources")
+    owner = owners.get("last_seen_at") if isinstance(owners, dict) else None
+    if isinstance(owner, str) and owner.strip():
+        tok = owner.strip().lower()
+        return (
+            tok not in _BATCH_SOURCES
+            and not any(marker in tok for marker in _BATCH_CHANNEL_MARKERS)
+            and not is_held_source(tok)
+            and not never_counts_as_live(tok)
+        )
+    return _has_live_contributor(data)
+
+
 # Stamps that exist for the diagnostics only (#1881). The age verdict takes the
 # NEWEST stamp of the map, so a fresh climate stamp beside an 82 h odometer
 # would make the whole car read as fresh. They stay in ``field_captured_ts``
 # (the per-sensor ``data_captured_at`` attribute and the diagnostics dump read
 # them) and are left out here.
 _AGE_IGNORED_STAMPS = frozenset({"climatisation_state", "climatisation_reason"})
+
+
+def _capture_age_basis(data: dict[str, Any]) -> tuple[float | None, str | None]:
+    """``(age_seconds, basis_key)``: the capture age and the field that set it. (#1917)
+
+    The age is exactly what :func:`_capture_age_s` documents; ``basis_key`` is
+    the ``field_captured_ts`` key whose stamp produced it, or ``"last_seen_at"``
+    when that clock decided (the live-clock branch where it is strictly newer
+    than every stamp, and the fall-through that reads it). It is None when the
+    age is None. Among equal ages the lexicographically smallest key wins, so
+    the answer does not depend on dict order. Stamps left out of the age (a held
+    push source's, :data:`_AGE_IGNORED_STAMPS`, unparseable ones) can never be
+    the basis.
+    """
+    stamps = data.get("field_captured_ts")
+    if isinstance(stamps, dict):
+        # A stamp on a field a held push source owns dates a relayed dongle
+        # reading, not the car's feed. Left in, the newest stamp would be that
+        # reading after every trip and a feed frozen for days would read as
+        # minutes old. Same reasoning as the dongle "Datenstand" note at the
+        # fall-through below; judged by the field's CURRENT owner, because the
+        # stamp map itself carries no channel.
+        owners = data.get("field_sources")
+        if isinstance(owners, dict):
+            stamps = {
+                k: v for k, v in stamps.items()
+                if not is_held_source(owners.get(k))
+            }
+        stamps = {k: v for k, v in stamps.items() if k not in _AGE_IGNORED_STAMPS}
+        # No emptiness test on the map itself: it would be redundant. An empty
+        # map and a map whose every stamp is unparseable both yield an empty
+        # ``ages``, and the guard below already falls through for that — a
+        # mutation run proved the extra condition unreachable.
+        ages = [
+            (a, str(k)) for k, v in stamps.items()
+            if (a := _age_s(v)) is not None
+        ]
+        if ages:
+            # A future-dated stamp yields a NEGATIVE age, and a negative value
+            # wins min() outright: one broken clock among seventy would silence
+            # the verdict for the other sixty-nine. Measured before this guard
+            # existed: {+6 h, 90 h, 95 h} answered -6.0 h, so data_stale read
+            # false on a feed that had been frozen for four days.
+            #
+            # So the newest capture is taken from the stamps that are NOT in the
+            # future. Only when EVERY stamp is future-dated does the negative
+            # answer stand -- that is the deliberate #465 behaviour, where a car
+            # whose clock runs ahead raises no false alarm, and it is kept
+            # because then there is no sane stamp to prefer over it.
+            sane = [t for t in ages if t[0] >= 0]
+            # smallest age == newest capture; (age, key) orders an exact tie by
+            # the smaller field key, so the field named for it is deterministic.
+            stamp_age, stamp_key = min(sane) if sane else min(ages)
+
+            # #1917 (@InfObject) — he diagnosed the remaining half himself and
+            # his reading was right: on a car where the map holds ONE entry,
+            # "newest entry of the map" and "oldest thing we know" are the same
+            # number, and it beat a ``last_seen_at`` that was better evidence.
+            # His car: one portal stamp for target_soc at ~82.5 h against a
+            # ``last_seen_at`` of ~16.3 h from a live channel, so the verdict
+            # dated the whole merged vehicle at 82 h.
+            #
+            # Why the map is mostly the batch clock: ``field_captured_ts`` is
+            # written by the EU Data Act mapper for the values it asks to record
+            # (battery level, odometer, range, target charge level, charging
+            # and plug state, fuel level, closures and a few more). The climate
+            # state and reason are stamped too (#1881) but are left out of the
+            # age verdict above. The vw.de status mappers stamp their values
+            # with the body's ``carCapturedTimestamp`` as well. While that live
+            # channel contributes, the branch below compares those stamps with
+            # the live clock like the others. After the channel stops answering,
+            # ``reconcile`` carries its values forward. Of those, only the battery
+            # level keeps its stamp (the car's own capture time, so it never makes
+            # the car look fresher than it is); the other carried values lose
+            # theirs and drop out of the map. Values a one-time export filled in
+            # are a separate case and keep their stamp when carried (#1780).
+            # ``last_seen_at`` is written by eight channels. So a stamp
+            # from the map may only override ``last_seen_at`` when that clock is
+            # itself batch; where a live channel contributed, the fresher of the
+            # two wins. The original portal-only case is untouched, because
+            # there every contributor is batch and the stamp still decides.
+            #
+            # Whether ``last_seen_at`` is a live clock is read from its recorded
+            # owner, ``field_sources["last_seen_at"]`` (#1917, @tdrieshof): a
+            # live channel that sent only master data must not turn a portal
+            # date into a live one. Only a snapshot without a usable owner (an
+            # old cache) falls back to the contributor set, which is a proxy
+            # and no guarantee. ``reconcile`` keeps the owner with the value
+            # when it carries or keeps ``last_seen_at``.
+            #
+            # Deliberately NOT done here, both from the same comment on #1917:
+            # the map is not dropped (it is right for the case it was built
+            # for), and the age THRESHOLD is not touched — that is the open half
+            # of the original report, and mixing a correctness fix with a tuning
+            # decision would make both harder to judge.
+            if _last_seen_is_live_clock(data):
+                live_age = _age_s(data.get("last_seen_at"))
+                if (
+                    live_age is not None and live_age >= 0
+                    and stamp_age >= 0 and live_age < stamp_age
+                ):
+                    # strictly newer: on an exact tie the stamp field stays
+                    return live_age, "last_seen_at"
+            return stamp_age, stamp_key
+    # ``data_captured_at`` is deliberately NOT consulted. It is written in
+    # exactly one place -- the KWP2000 dongle (``plugandplay.py``) -- and that
+    # client documents it as refreshing "only when the car is driven / on
+    # ignition". Anchoring the verdict on it would flag every dongle car parked
+    # longer than the threshold, which is a parked car rather than a frozen
+    # feed: the indicator exists to say the feed broke, not that the owner took
+    # the train. Prash's decision, 2026-10-28. The dongle still surfaces that
+    # stamp as the per-sensor *Data captured at* attribute, where it answers the
+    # question it can actually answer.
+    seen_age = _age_s(data.get("last_seen_at"))
+    return seen_age, ("last_seen_at" if seen_age is not None else None)
 
 
 def _capture_age_s(data: dict[str, Any]) -> float | None:
@@ -475,96 +618,36 @@ def _capture_age_s(data: dict[str, Any]) -> float | None:
     A future-dated OCU clock still raises no false alarm (#465), but it can no
     longer mask sane stamps beside it: among many stamps the future-dated ones
     are ignored, and the negative age only stands when every stamp is one.
-    """
-    stamps = data.get("field_captured_ts")
-    if isinstance(stamps, dict):
-        # A stamp on a field a held push source owns dates a relayed dongle
-        # reading, not the car's feed. Left in, the newest stamp would be that
-        # reading after every trip and a feed frozen for days would read as
-        # minutes old. Same reasoning as the dongle "Datenstand" note at the
-        # fall-through below; judged by the field's CURRENT owner, because the
-        # stamp map itself carries no channel.
-        owners = data.get("field_sources")
-        if isinstance(owners, dict):
-            stamps = {
-                k: v for k, v in stamps.items()
-                if not is_held_source(owners.get(k))
-            }
-        stamps = {k: v for k, v in stamps.items() if k not in _AGE_IGNORED_STAMPS}
-        # No emptiness test on the map itself: it would be redundant. An empty
-        # map and a map whose every stamp is unparseable both yield an empty
-        # ``ages``, and the guard below already falls through for that — a
-        # mutation run proved the extra condition unreachable.
-        ages = [a for a in (_age_s(v) for v in stamps.values()) if a is not None]
-        if ages:
-            # A future-dated stamp yields a NEGATIVE age, and a negative value
-            # wins min() outright: one broken clock among seventy would silence
-            # the verdict for the other sixty-nine. Measured before this guard
-            # existed: {+6 h, 90 h, 95 h} answered -6.0 h, so data_stale read
-            # false on a feed that had been frozen for four days.
-            #
-            # So the newest capture is taken from the stamps that are NOT in the
-            # future. Only when EVERY stamp is future-dated does the negative
-            # answer stand -- that is the deliberate #465 behaviour, where a car
-            # whose clock runs ahead raises no false alarm, and it is kept
-            # because then there is no sane stamp to prefer over it.
-            sane = [a for a in ages if a >= 0]
-            # smallest age == newest capture
-            stamp_age = min(sane) if sane else min(ages)
 
-            # #1917 (@InfObject) — he diagnosed the remaining half himself and
-            # his reading was right: on a car where the map holds ONE entry,
-            # "newest entry of the map" and "oldest thing we know" are the same
-            # number, and it beat a ``last_seen_at`` that was better evidence.
-            # His car: one portal stamp for target_soc at ~82.5 h against a
-            # ``last_seen_at`` of ~16.3 h from a live channel, so the verdict
-            # dated the whole merged vehicle at 82 h.
-            #
-            # Why the map is mostly the batch clock: ``field_captured_ts`` is
-            # written by the EU Data Act mapper for the values it asks to record
-            # (battery level, odometer, range, target charge level, charging
-            # and plug state, fuel level, closures and a few more). The climate
-            # state and reason are stamped too (#1881) but are left out of the
-            # age verdict above. The vw.de status mappers stamp their values
-            # with the body's ``carCapturedTimestamp`` as well. While that live
-            # channel contributes, the branch below compares those stamps with
-            # the live clock like the others. After the channel stops answering,
-            # ``reconcile`` carries its values forward. Of those, only the battery
-            # level keeps its stamp (the car's own capture time, so it never makes
-            # the car look fresher than it is); the other carried values lose
-            # theirs and drop out of the map. Values a one-time export filled in
-            # are a separate case and keep their stamp when carried (#1780).
-            # ``last_seen_at`` is written by eight channels. So a stamp
-            # from the map may only override ``last_seen_at`` when that clock is
-            # itself batch; where a live channel contributed, the fresher of the
-            # two wins. The original portal-only case is untouched, because
-            # there every contributor is batch and the stamp still decides.
-            #
-            # The contributor set is the proxy used, not per-field provenance for
-            # ``last_seen_at`` itself — that does not exist, and inventing one
-            # for this would be a bigger change than the defect warrants. Stated
-            # here so nobody later reads the proxy as a guarantee.
-            #
-            # Deliberately NOT done here, both from the same comment on #1917:
-            # the map is not dropped (it is right for the case it was built
-            # for), and the age THRESHOLD is not touched — that is the open half
-            # of the original report, and mixing a correctness fix with a tuning
-            # decision would make both harder to judge.
-            if _has_live_contributor(data):
-                live_age = _age_s(data.get("last_seen_at"))
-                if live_age is not None and live_age >= 0:
-                    return min(stamp_age, live_age) if stamp_age >= 0 else stamp_age
-            return stamp_age
-    # ``data_captured_at`` is deliberately NOT consulted. It is written in
-    # exactly one place -- the KWP2000 dongle (``plugandplay.py``) -- and that
-    # client documents it as refreshing "only when the car is driven / on
-    # ignition". Anchoring the verdict on it would flag every dongle car parked
-    # longer than the threshold, which is a parked car rather than a frozen
-    # feed: the indicator exists to say the feed broke, not that the owner took
-    # the train. Prash's decision, 2026-10-28. The dongle still surfaces that
-    # stamp as the per-sensor *Data captured at* attribute, where it answers the
-    # question it can actually answer.
-    return _age_s(data.get("last_seen_at"))
+    The logic lives in :func:`_capture_age_basis`, which also says WHICH field
+    set the age (#1917); this function returns its age and nothing else.
+    """
+    return _capture_age_basis(data)[0]
+
+
+def _freshest_capture_age(
+    current: dict[str, Any], previous: Any,
+) -> tuple[float | None, str | None, str | None]:
+    """``(age_s, basis_field, basis_source)`` of the fresher of two snapshots. (#1917)
+
+    #1431 — the previous (advance-only held) snapshot wins only when its age is
+    known and strictly smaller than this poll's, or when this poll has none.
+    The basis field and its source token (``field_sources[basis]``) are read
+    from the SAME snapshot that won, so the repair never names a field of one
+    snapshot with the age of the other. The source is None unless it is a
+    non-blank string.
+    """
+    snap = current
+    age, basis = _capture_age_basis(current)
+    if isinstance(previous, dict):
+        prev_age, prev_basis = _capture_age_basis(previous)
+        if prev_age is not None and (age is None or prev_age < age):
+            snap, age, basis = previous, prev_age, prev_basis
+    owners = snap.get("field_sources")
+    source = owners.get(basis) if isinstance(owners, dict) and basis else None
+    if not (isinstance(source, str) and source.strip()):
+        source = None
+    return age, basis, source
 
 
 # Stage-0 EU-DA observability — map the portal connector's ``last_no_data_reason``
@@ -836,6 +919,23 @@ def _is_selfhealing_poll_error(err: object) -> bool:
     # de-escalate it from the public Error Reporter like a 5xx.
     if isinstance(err, (UpstreamUnavailableError, TokenRefreshRetryError)):
         return True
+
+    # #2649 — the companion (ADB phone) channel is opt-in, best-effort, and reads
+    # a real phone over the network. `uiautomator dump` returning nothing twice —
+    # the phone asleep, the app backgrounded, the screen secured, the UI never
+    # going idle, or Android killing the dump process ("Killed") — is an
+    # environmental, self-recovering condition, not our defect, and the channel
+    # already backs off 30 min doubling to six hours above this. The whole
+    # CompanionTransportError class self-heals: a genuine failure on that channel
+    # is the user's phone or ADB setup, which the public Error Reporter cannot act
+    # on either. A defect in OUR code still raises its own type (ValueError,
+    # KeyError, …), which this guard never touches — and so does a bare
+    # RuntimeError, CompanionTransportError's base, which this does not suppress.
+    from .companion.transport import CompanionTransportError  # noqa: PLC0415
+
+    if isinstance(err, CompanionTransportError):
+        return True
+
     if isinstance(err, APIError):
         status = getattr(err, "status", 0)
         if status >= 500 or status == 429:
@@ -2026,6 +2126,7 @@ def _note_portal_fallback(coordinator: Any) -> None:
     never break a poll."""
     try:
         from .const import (  # noqa: PLC0415
+            CONF_DATA_ACT_IDENTIFIERS,
             CONF_PORTAL_FALLBACK_NOTICE,
             PORTAL_FALLBACK_RAISED,
         )
@@ -2033,6 +2134,20 @@ def _note_portal_fallback(coordinator: Any) -> None:
         tokens = getattr(getattr(coordinator, "_cariad_client", None), "_tokens", None)
         strategy = getattr(tokens, "strategy", "") if tokens else ""
         if not _portal_fallback_unconfirmed(coordinator, strategy):
+            return
+        # #2802 (DirkUHofmann) — do not prompt to authorise a standing request
+        # when one is already active. On a CUPRA the OLA API is behind the
+        # attestation wall, so the portal legitimately takes over at runtime and
+        # carries data from an existing request; after a primary-strategy change
+        # the card would otherwise appear with its premise already false. Active
+        # identifiers (persisted per VIN, options folding to data) mean a request
+        # is live and adopted — the provisioner is a no-op then — so the notice
+        # is moot. The flag is left unset, so a true authless fallback with no
+        # request still raises it, now and later. Matches the kickoff's read order.
+        if (
+            coordinator.entry.options.get(CONF_DATA_ACT_IDENTIFIERS)
+            or coordinator.entry.data.get(CONF_DATA_ACT_IDENTIFIERS)
+        ):
             return
         if coordinator.entry.data.get(CONF_PORTAL_FALLBACK_NOTICE):
             return  # already raised (or confirmed): once per entry
@@ -2159,6 +2274,11 @@ class VagConnectCoordinator(DataUpdateCoordinator):
         # sensor flips back OFF (idempotent automation trigger). Empty until
         # the first successful send for a VIN.
         self.abrp_last_sent_fingerprint: dict[str, tuple[Any, ...]] = {}
+
+        # Spritmonitor.de charging log (spritmonitor_push.py). Created on the
+        # first poll that finds a car switched on in the options; None until
+        # then, so an entry that never uses it keeps no state and makes no call.
+        self._spritmonitor: Any = None
 
         # Per-VIN capabilities cache. Hydrated best-effort during setup.
         # Read by Capability-Filter Phase 3 (v1.13.0) at PRE-entity-
@@ -3135,6 +3255,14 @@ class VagConnectCoordinator(DataUpdateCoordinator):
                 await self._apply_test_cohort()
             except Exception as exc:  # noqa: BLE001
                 _LOGGER.debug("test-cohort apply skipped (%s)", type(exc).__name__)
+
+            # #2756 — push the per-entry command-confirmation timeout to the
+            # primary client (VW/Audi BFF only; a no-op for brands without the
+            # confirm loop). fail-soft, idempotent.
+            try:
+                self._apply_confirm_timeout()
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("confirm-timeout apply skipped (%s)", type(exc).__name__)
 
             # v4.7.11 (#465/#632/#966) — arm the opt-in vw.de credential-relogin
             # flag on the website-authproxy connector(s). Runs after both arm
@@ -4640,6 +4768,39 @@ class VagConnectCoordinator(DataUpdateCoordinator):
             return "eu_data_act"
         return str(data.get(CONF_BRAND, "")) or "primary"
 
+    def _apply_confirm_timeout(self) -> None:
+        """#2756 (@TheCableGuy99) — set the command-confirm poll count on the
+        primary client from the per-entry timeout (seconds). VW/Audi BFF only:
+        a client without ``_confirm_attempts`` (SEAT/CUPRA, portal-only) is
+        skipped. The seconds->attempts conversion lives here, where the real 3 s
+        poll interval applies, so the hot confirm loop stays a plain range().
+        Read from ``entry.data`` (the options listener folds options into data)."""
+        import math  # noqa: PLC0415
+
+        from .cariad.api.vw_eu import _BFF_CONFIRM_SLEEP_S  # noqa: PLC0415
+        from .const import (  # noqa: PLC0415
+            CONF_CONFIRM_TIMEOUT_S,
+            DEFAULT_CONFIRM_TIMEOUT_S,
+            MAX_CONFIRM_TIMEOUT_S,
+            MIN_CONFIRM_TIMEOUT_S,
+        )
+
+        client = self._cariad_client
+        if client is None or not hasattr(client, "_confirm_attempts"):
+            return
+        raw = self.entry.data.get(CONF_CONFIRM_TIMEOUT_S, DEFAULT_CONFIRM_TIMEOUT_S)
+        try:
+            timeout_s = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            timeout_s = float(DEFAULT_CONFIRM_TIMEOUT_S)
+        if not math.isfinite(timeout_s):
+            timeout_s = float(DEFAULT_CONFIRM_TIMEOUT_S)
+        # Clamp to the option's own bounds so a value that bypassed the UI
+        # selector (a config import, a hand-edited entry) cannot make the confirm
+        # window absurdly short or long. The UI already enforces this range.
+        timeout_s = min(max(timeout_s, MIN_CONFIRM_TIMEOUT_S), MAX_CONFIRM_TIMEOUT_S)
+        client._confirm_attempts = max(1, math.ceil(timeout_s / _BFF_CONFIRM_SLEEP_S))
+
     async def _apply_test_cohort(self) -> None:
         """#923 — wire the opt-in test-cohort flag to the vw.de connector(s) and
         the dismissible share Repair. The flag is read from ``entry.data`` (the
@@ -4889,6 +5050,16 @@ class VagConnectCoordinator(DataUpdateCoordinator):
             last = {}
             self._channel_last_active = last
         vin_last: dict[str, str] = last.setdefault(vin, {})
+        # #2826 (donjo3) — on a companion (ADB) entry the primary channel is the
+        # phone. Its last good reading is carried forward every poll, so those
+        # fields stay booked to the companion channel even after the ADB Bridge
+        # reports no phone; counting them as a live contribution froze the
+        # connectivity sensor on "active" and kept advancing last_active.
+        companion_token = (
+            self._primary_channel_name()
+            if getattr(self, "entry", None) is not None and self.is_companion()
+            else None
+        )
         status: dict[str, dict[str, Any]] = {}
         for token in self._armed_data_channels(vin):
             if token == "skoda_official":
@@ -4905,6 +5076,9 @@ class VagConnectCoordinator(DataUpdateCoordinator):
                 }
                 continue
             n = sum(1 for t in field_sources.values() if t == token)
+            if token == companion_token and n and not self._companion_adb_live():
+                # #2826 — carried-forward cache, not a live read: report standby.
+                n = 0
             active = n > 0
             if active:
                 vin_last[token] = now_iso
@@ -5674,9 +5848,11 @@ class VagConnectCoordinator(DataUpdateCoordinator):
         never sink the poll, and command routing is never touched."""
         from .cariad._channel_merge import annotate_provenance  # noqa: PLC0415
 
-        # #2284 — a snapshot the Škoda official failover served after a failed
-        # primary read keeps that channel's name. Labelled as the primary, its
-        # values were booked to the channel that had just failed, and
+        # #2284 — a snapshot the Škoda official API served keeps that channel's
+        # name: the failover after a failed primary read, and the "official_only"
+        # read in SkodaClient.get_status. Labelled as the primary, its values
+        # were booked to the channel that had just failed (or, in "official_only",
+        # to the portal or mysmob channel that was not read at all), and
         # _merge_official_live asked the official API a second time this poll.
         origin = (
             "skoda_official"
@@ -6124,6 +6300,13 @@ class VagConnectCoordinator(DataUpdateCoordinator):
                 continue
             if isinstance(result, VehicleData):
                 merged = await self._merge_supplementary(vin, result)
+                # #2284: Give a configured Škoda fallback the same chance as
+                # on a regular poll before retaining an old snapshot at setup.
+                # The shared helper keeps the mode, quota and no-double-read rules.
+                if merged.no_data:
+                    revived = await self._revive_from_official(vin)
+                    if revived is not None:
+                        merged = revived
                 data = merged.to_dict()
                 data["_client"] = self._cariad_client
                 prepared.append((
@@ -6314,6 +6497,13 @@ class VagConnectCoordinator(DataUpdateCoordinator):
                 # until a restart. update_interval is None here, so this loop —
                 # not _async_update_data — is the periodic path. No-op non-MBB.
                 await self._refresh_mbb_command_capabilities()
+                # #968 — refresh the ADB Bridge add-on's /health phases on the
+                # same cadence, before the read. The add-on answers /health even
+                # with no phone connected, so the "Companion add-on status" sensor
+                # shows the pairing phase while a not-yet-paired car's read fails.
+                # No-op for every entry that does not reach the phone through the
+                # add-on, and it never raises.
+                await self._refresh_companion_addon_status()
                 # #584 — capture the client up front. A Reconfigure unload nulls
                 # self._cariad_client, and any await above (sleep / watchdog /
                 # capability refresh) yields long enough for that to land mid-cycle;
@@ -6686,6 +6876,17 @@ class VagConnectCoordinator(DataUpdateCoordinator):
                 # hits a manual refresh still carries a CURRENT session across a
                 # restart, not the aging setup-time snapshot. Idempotent: the
                 # equality guard makes it a no-op unless the jar actually moved.
+                #
+                # #2723 — the SOLE-mode website-authproxy jar rotates the same way
+                # on a mid-poll maybe_roll(), but _persist_website_cookies ran only
+                # in async_setup and the manual refresh, never here. A vw.de-only
+                # entry that never hit a manual refresh therefore replayed the
+                # setup-time cookies on the next restart and failed with
+                # "invalid_credentials". Persist the rotated website cookies in the
+                # poll loop too, exactly as the manual refresh already does. Same
+                # strict guard (website-authproxy entry, logged-in, changed jar),
+                # so it is a no-op for every other entry.
+                self._persist_website_cookies()
                 self._persist_supplementary_cookies()
                 # v2.26.0 (ckomma #21) — persist the companion rate-limit backoff
                 # if it moved this poll. No-op for non-companion entries.
@@ -6778,6 +6979,13 @@ class VagConnectCoordinator(DataUpdateCoordinator):
                 except Exception:  # noqa: BLE001
                     pass
                 await self._async_push_update(fresh, success=any_success)
+                # Spritmonitor.de charging log: off unless the user chose a
+                # Spritmonitor vehicle for a car in the options. Never lets a
+                # failure reach the poll.
+                try:
+                    await self._async_spritmonitor_after_poll()
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.debug("Spritmonitor step failed: %s", type(err).__name__)
 
                 # v2.4.1 (#281+#282) — OLA defense-in-depth Layer 4 + #1301
                 # portal-mode auto-resolve. Cheap attr checks; no-op for non-OLA
@@ -8064,6 +8272,14 @@ class VagConnectCoordinator(DataUpdateCoordinator):
             ):
                 return True
             return mbb_gate
+        # #2765 — Škoda official public-API channel: when it is this entry's only
+        # command path (read-only portal + key), it decides which commands exist —
+        # the six it implements are shown, the rest hidden. Returns None otherwise,
+        # so a working-mysmob Škoda falls through to the BFF capability gate below
+        # unchanged.
+        official_gate = self._skoda_official_command_capability(vin, command_id)
+        if official_gate is not None:
+            return official_gate
         return _bff_command_capability(self, vin, brand, command_id)
 
     def window_heating_rests_on_climatisation(self, vin: str) -> bool:
@@ -9416,7 +9632,6 @@ class VagConnectCoordinator(DataUpdateCoordinator):
             # it earlier, while a high option holds it back with the verdict.
             _threshold_s = self._stale_threshold_s()
             _repair_threshold_s = max(STALE_DATA_MIN_AGE_S, _threshold_s)
-            _age = _capture_age_s(data)
             # #5 (#1431 Lagaff86) — the EU-DA portal ships a fresh data block
             # next to a frozen one, so THIS poll's raw last_seen_at can be the
             # OLDER contested stamp while a newer capture is already recorded.
@@ -9426,11 +9641,11 @@ class VagConnectCoordinator(DataUpdateCoordinator):
             # stale stamp next to a fresh one does not fire a false "N hours old"
             # repair. A genuinely fresher capture (smaller age) still wins and
             # clears the repair; a genuinely frozen feed (both old) still flags.
+            # #1917 -- the same comparison also says WHICH field set the winning
+            # age and which channel it came from, read from the winning snapshot,
+            # so the repair can name them. The age itself is unchanged.
             _prev_snap = (getattr(self, "vehicles", None) or {}).get(_vin_sd)
-            if isinstance(_prev_snap, dict):
-                _prev_age = _capture_age_s(_prev_snap)
-                if _prev_age is not None and (_age is None or _prev_age < _age):
-                    _age = _prev_age
+            _age, _age_field, _age_source = _freshest_capture_age(data, _prev_snap)
             # #465 — automatable twin of the stale-data Repair: a
             # device_class=PROBLEM binary the user can drive automations off,
             # from the SAME capture-age + threshold so the binary and the Repair
@@ -9466,10 +9681,25 @@ class VagConnectCoordinator(DataUpdateCoordinator):
                 # says only "***022149" is unactionable on a two-car account:
                 # the reporter had an Audi and a Škoda and could not tell which
                 # one it meant without looking the VIN up.
+                # #2284 — a primary sign-in that failed while a fallback keeps
+                # the poll alive is named on the card. ``is True`` and the int
+                # check keep a mocked client from reading as a failure.
+                _cl = getattr(self, "_cariad_client", None)
+                _si_failed = (
+                    getattr(_cl, "_primary_signin_failed", False) is True
+                )
+                _si_status = getattr(_cl, "_primary_signin_status", None)
+                if not (
+                    isinstance(_si_status, int) and not isinstance(_si_status, bool)
+                ):
+                    _si_status = None
                 raise_issue_stale_data(
                     self.hass, self.entry.entry_id, _vin_sd,
                     masked_vin=mask_vin(_vin_sd), age_hours=int(_age // 3600),
                     car=self._car_label(_vin_sd, data),
+                    signin_failed=_si_failed,
+                    signin_status=_si_status if _si_failed else None,
+                    basis_field=_age_field, basis_source=_age_source,
                 )
             else:
                 clear_stale_data_issue(self.hass, self.entry.entry_id, _vin_sd)
@@ -10078,7 +10308,78 @@ class VagConnectCoordinator(DataUpdateCoordinator):
             ppe_mode = bool(data.get(CONF_FORCE_PPE_CLIMATE, False))
         return {"ppe_mode": True} if ppe_mode else {}
 
+    # #922 — per-seat climate pre-conditioning. The choice is a stored setting
+    # (four CONFIG switches), not a command: it lives in the entry options,
+    # keyed per VIN, and the climate start reads it so turning climate on from
+    # the UI or an automation heats exactly the chosen seats. Audi + VW EU only
+    # — the rich climate payload carries the zone flags there; other backends
+    # drop them (see async_start_climate_control).
+    _CLIMATE_SEATS: tuple[str, ...] = ("fl", "fr", "rl", "rr")
+
+    def _climate_seat_option(self, vin: str, pos: str) -> str:
+        return f"climate_seat_{pos}_{vin}"
+
+    def _climate_seat_selection(self, vin: str) -> dict[str, bool]:
+        # Options THEN data: the options update-listener folds options into data
+        # (mirrors _spin_from_entry and the companion read switches).
+        options = dict(getattr(self.entry, "options", None) or {})
+        data = dict(getattr(self.entry, "data", None) or {})
+        return {
+            pos: bool(
+                options.get(
+                    self._climate_seat_option(vin, pos),
+                    data.get(self._climate_seat_option(vin, pos), False),
+                )
+            )
+            for pos in self._CLIMATE_SEATS
+        }
+
+    def is_climate_seat_on(self, vin: str, pos: str) -> bool:
+        return self._climate_seat_selection(vin).get(pos, False)
+
+    def set_climate_seat(self, vin: str, pos: str, enabled: bool) -> None:
+        current = dict(self.entry.options or {})
+        current[self._climate_seat_option(vin, pos)] = enabled
+        self.hass.config_entries.async_update_entry(self.entry, options=current)
+
+    def _is_aux_only(self, vin: str) -> bool:
+        """#2394 — the car has an engine pre-heater but no climatisation.
+
+        A petrol car that reports ``auxiliaryHeating`` and no ``climatisation``
+        capability 404s on ``climatisation/start`` (seen on petrol A6/S6 cars).
+        myAudi drives the pre-heater for it instead. Conservative and tri-state:
+        only an *explicit* climatisation ``False`` together with an *explicit*
+        aux ``True`` qualifies — unknown (``None``) capabilities never reroute,
+        so the common case is untouched.
+        """
+        return (
+            self.command_capability_supported(vin, "command_start_climate") is False
+            and self.command_capability_supported(vin, "command_start_aux_heating")
+            is True
+        )
+
     async def async_start_climatisation(self, vin: str) -> None:
+        # #2394 — aux-only car: route to the pre-heater instead of 404ing on
+        # climatisation/start. Checked before the per-seat selection: an
+        # aux-only car has no climatisation capability, so the rich per-seat
+        # start would 404 the same way.
+        if self._is_aux_only(vin):
+            await self.async_start_aux_heating(vin)
+            return
+        # #922 — honour the per-seat selection. Only on Audi/VW EU (the rich
+        # payload carries zone flags; the brand guard also keeps a stale option
+        # on another backend from recursing through the climate-control
+        # fallback). No seat chosen → the plain start, unchanged.
+        seats = self._climate_seat_selection(vin)
+        if any(seats.values()) and str(
+            self.entry.data.get(CONF_BRAND, "")
+        ).lower() in ("audi", "volkswagen"):
+            await self.async_start_climate_control(
+                vin,
+                seat_fl=seats["fl"], seat_fr=seats["fr"],
+                seat_rl=seats["rl"], seat_rr=seats["rr"],
+            )
+            return
         # v1.11.1 (3B-Part-3) — optimistic UI: climate flips to active
         # immediately. Backend value will overwrite on next poll if it
         # disagrees (which is rare — start succeeds for entitled VINs).
@@ -10093,6 +10394,10 @@ class VagConnectCoordinator(DataUpdateCoordinator):
         )
 
     async def async_stop_climatisation(self, vin: str) -> None:
+        # #2394 — aux-only car: stop the pre-heater, not climatisation.
+        if self._is_aux_only(vin):
+            await self.async_stop_aux_heating(vin)
+            return
         # v1.11.1 (3B-Part-3) — optimistic UI.
         await self._cariad_cmd_optimistic(
             vin, "command_stop_climate",
@@ -10397,23 +10702,50 @@ class VagConnectCoordinator(DataUpdateCoordinator):
             one_off_day=one_off_day,
         )
 
+    def _require_engine_capability(
+        self, vin: str, feature: str, command_id: str
+    ) -> None:
+        """#2394 — brand + tri-state capability gate for remote engine commands.
+
+        Only ``AudiClient`` implements the engine commands, and a car that does
+        not advertise ``engineControl``/``engineRemoteStart`` answers the CARIAD
+        BFF ``/engine/{VIN}/start`` with a 400/502 that reads like an integration
+        bug (a petrol A6/S6 with no remote-start capability).
+        Decide it up front instead: an honest ``feature_not_supported`` for the
+        wrong brand or an explicit capability ``False``. Tri-state, same as every
+        other command gate (cf. ``async_unlock_trunk``) — only an explicit
+        ``False`` blocks; ``None`` (empty capability cache) passes.
+        """
+        if str(self.entry.data.get(CONF_BRAND, "")).lower() != "audi":
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="feature_not_supported",
+                translation_placeholders={"feature": feature},
+            )
+        if self.command_capability_supported(vin, command_id) is False:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="feature_not_supported",
+                translation_placeholders={"feature": feature},
+            )
+
     async def async_engine_start(self, vin: str) -> None:
         """v1.14.0 (#28) — Audi ICE Remote Engine Start.
 
         Audi-only — the underlying client method is implemented on
-        ``AudiClient`` (CARIAD-BFF ``/vehicle/v1/engine/{VIN}/...``).
-        Other brands' clients don't expose ``command_engine_start`` so
-        the dispatch will raise ``AttributeError``, which Phase 2's
-        ``record_command_failure`` then classifies as
-        ``MISSING_CAPABILITY``.
-
-        Capability gating (Phase 3, v1.13.0) is recommended on the
-        platform side — see ``cariad/_capabilities.py``.
+        ``AudiClient`` (CARIAD-BFF ``/vehicle/v1/engine/{VIN}/...``). The brand
+        and capability gate (#2394) runs first so an unsupported car gets an
+        honest ``feature_not_supported`` instead of a BFF 400/502 that reads
+        like an integration bug.
         """
+        self._require_engine_capability(vin, "engine_start", "command_engine_start")
         await self._cariad_cmd(vin, "command_engine_start")
 
     async def async_engine_stop(self, vin: str) -> None:
-        """v1.14.0 (#28) — Audi ICE Remote Engine Stop. No S-PIN required."""
+        """v1.14.0 (#28) — Audi ICE Remote Engine Stop. No S-PIN required.
+
+        Same brand + capability gate as ``async_engine_start`` (#2394)."""
+        self._require_engine_capability(vin, "engine_stop", "command_engine_stop")
         await self._cariad_cmd(vin, "command_engine_stop")
 
     # ── v1.17.1 (Bruno-Collection) — SEAT/CUPRA new commands ───────────
@@ -10778,6 +11110,18 @@ class VagConnectCoordinator(DataUpdateCoordinator):
 
         return bool(self.entry.data.get(CONF_STRATEGY) == STRATEGY_COMPANION_ADB)
 
+    def _companion_adb_live(self) -> bool:
+        """#2826 (donjo3) — True when the ADB Bridge add-on currently has a phone
+        connected, read from the /health phase refreshed each poll into
+        ``_companion_addon_status`` by ``_refresh_companion_addon_status``. Unknown
+        (not probed yet) counts as live, so the connectivity sensor is never forced
+        to standby before the first health read; a reachable add-on with no phone
+        (``connected`` false / waiting) or an unreachable one counts as not live."""
+        st = getattr(self, "_companion_addon_status", None)
+        if not isinstance(st, dict):
+            return True
+        return st.get("connected") is True
+
     def _companion_skips_nightly_reduction(self) -> bool:
         """#1552 — a companion (ADB) entry reads over local ADB, which has no
         cloud rate limit, so the overnight interval doubling only makes sense
@@ -10986,6 +11330,39 @@ class VagConnectCoordinator(DataUpdateCoordinator):
         if self._started:
             self.companion_walk_details_next()
             await self.async_request_refresh()
+
+    @property
+    def companion_addon_status(self) -> dict[str, Any] | None:
+        """#968 — the ADB Bridge add-on's last /health phases, or None.
+
+        Per entry (one add-on per companion entry), refreshed by
+        ``_refresh_companion_addon_status`` on the poll cadence. The
+        "Companion add-on status" sensor reads this. ``None`` before the first
+        probe; ``{"unreachable": True}`` when the add-on could not be reached.
+        Never carries an IP, serial or token — ``health`` sanitises its output.
+        """
+        return getattr(self, "_companion_addon_status", None)
+
+    async def _refresh_companion_addon_status(self) -> None:
+        """#968 — refresh the add-on's /health phases for the status sensor.
+
+        Runs on the existing poll cadence (no tight loop of its own) and, unlike
+        a vehicle read, needs no phone connected: a not-yet-paired add-on still
+        answers /health, so the status sensor shows the pairing phase while the
+        car read fails. A no-op for every entry that does not reach the phone
+        through the add-on. Never raises — a poll must not die on a diagnostic
+        probe — and records only the sanitised phases, never an IP/serial/token.
+        """
+        transport = getattr(getattr(self, "_cariad_client", None), "_transport", None)
+        health = getattr(transport, "health", None)
+        if not callable(health):
+            return
+        try:
+            self._companion_addon_status = await health()
+        except Exception:  # noqa: BLE001 — a status probe must never fail the poll
+            # Distinct from "before first probe" (None): the add-on is down, the
+            # token is wrong, or the host/port is off — the sensor says so.
+            self._companion_addon_status = {"unreachable": True}
 
     def companion_walk_details_next(self) -> None:
         """#968 — have the next companion read walk every detail it reads.
@@ -11207,6 +11584,71 @@ class VagConnectCoordinator(DataUpdateCoordinator):
         except Exception:  # noqa: BLE001
             pass
 
+    def _skoda_official_commands_armed(self) -> bool:
+        """True when this Škoda entry has the official public-API command channel
+        armed with at least one X-API-Key.
+
+        Mirrors the MBB-command-channel exception in :meth:`is_read_only`: the six
+        official commands (charge / climate / active-ventilation start+stop) then
+        have a real path even on a read-only portal primary, so command entities
+        should exist. Gated on the config key (never ``getattr`` on the client
+        alone — a MagicMock test client auto-vivifies it truthy) AND the armed
+        connector, and never in ``mysmob_only`` mode where the user turned the
+        channel off."""
+        from .const import (  # noqa: PLC0415
+            CONF_BRAND,
+            CONF_SKODA_OFFICIAL_API_KEY,
+            CONF_SKODA_OFFICIAL_KEYS,
+        )
+        try:
+            if str(self.entry.data.get(CONF_BRAND, "")).lower() != "skoda":
+                return False
+        except Exception:  # noqa: BLE001
+            return False
+        if self._skoda_official_mode() == "mysmob_only":
+            return False
+        client = getattr(self, "_cariad_client", None)
+        if getattr(client, "_supplementary_official", None) is None:
+            return False
+        data = self.entry.data or {}
+        if str(data.get(CONF_SKODA_OFFICIAL_API_KEY) or "").strip():
+            return True
+        keys = data.get(CONF_SKODA_OFFICIAL_KEYS) or {}
+        return any(
+            isinstance(rec, dict) and rec.get("key") for rec in keys.values()
+        )
+
+    def _skoda_official_command_capability(
+        self, vin: str, command_id: str
+    ) -> bool | None:
+        """Tri-state command capability for the Škoda official public-API channel,
+        shaped like :func:`_mbb_command_capability`.
+
+        Returns ``None`` unless this entry's ONLY command path is that channel — a
+        read-only portal primary (``data_act_portal`` / ``device_grant_portal``)
+        with an official key armed. In that state the public API implements exactly
+        the six commands in ``_SKODA_OFFICIAL_COMMANDS`` (charge / climate /
+        active-ventilation start+stop), so this returns ``True`` for those and
+        ``False`` for every other command. Without the gate the un-forced
+        read-only (see :meth:`is_read_only`) would spawn lock / auxiliary-heating /
+        window-heating / target-SoC entities that have no official route and could
+        only ever fail on press."""
+        client = getattr(self, "_cariad_client", None)
+        tokens = getattr(client, "_tokens", None) if client else None
+        strategy = getattr(tokens, "strategy", "") if tokens else ""
+        if strategy not in ("data_act_portal", "device_grant_portal"):
+            return None
+        if not self._skoda_official_commands_armed():
+            return None
+        if command_id not in self._SKODA_OFFICIAL_COMMANDS:
+            return False
+        # The six exist only for a VIN that actually resolves to a key.
+        off = getattr(client, "_supplementary_official", None)
+        has_key = getattr(off, "has_key_for", None)
+        if callable(has_key) and not has_key(vin):
+            return False
+        return True
+
     def is_read_only(self) -> bool:
         """v1.12.0 (#63) — return True if user enabled Read-only Mode.
 
@@ -11293,10 +11735,17 @@ class VagConnectCoordinator(DataUpdateCoordinator):
             # primary: then lock/climate/charge DO have a path (they route to
             # the MBB connector), so command entities should exist. Fall through
             # to the user toggle below instead of forcing read-only.
-            if not (
+            _mbb_armed = bool(
                 self.entry.data.get(CONF_MBB_COMMAND_CHANNEL)
                 and getattr(client, "_mbb_command", None) is not None
-            ):
+            )
+            # #2765 — OR the Škoda official public-API command channel is armed
+            # with a key: its six commands (charge / climate / active-ventilation)
+            # route to the official client when mysmob refuses, so a read-only
+            # portal Škoda is command-capable for those. Same shape as MBB above;
+            # ``_skoda_official_command_capability`` narrows the spawned entities
+            # to exactly those six.
+            if not (_mbb_armed or self._skoda_official_commands_armed()):
                 return True
         options = dict(getattr(self.entry, "options", None) or {})
         data = dict(getattr(self.entry, "data", None) or {})
@@ -11355,6 +11804,29 @@ class VagConnectCoordinator(DataUpdateCoordinator):
             ):
                 return True
         return False
+
+    # ── Spritmonitor.de charging log ────────────────────────────────────────
+
+    async def _async_spritmonitor_after_poll(self) -> None:
+        """Hand this poll's snapshots to the Spritmonitor sender, if it is on."""
+        from .spritmonitor_push import (  # noqa: PLC0415
+            SpritmonitorPush,
+            settings_of,
+        )
+
+        data = dict(getattr(self.entry, "data", None) or {})
+        token, targets = settings_of(data)
+        if not token or not targets:
+            return
+        if self._spritmonitor is None:
+            self._spritmonitor = SpritmonitorPush(self.hass, self.entry.entry_id)
+        with self._vehicles_lock:
+            snapshots = {
+                vin: dict(self.vehicles[vin])
+                for vin in targets
+                if isinstance(self.vehicles.get(vin), dict)
+            }
+        await self._spritmonitor.async_after_poll(snapshots, data)
 
     # ── v2.15.5 — ABRP (A Better Routeplanner) telemetry push ───────────────
 

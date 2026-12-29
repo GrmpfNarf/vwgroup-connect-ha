@@ -181,6 +181,32 @@ _SCOUT_REPAIR_SKIP_LEAVES: frozenset[str] = frozenset({
     # paths are published unmasked — an identifier-shaped key would go out
     # verbatim. #2078 stays open as the mapping question.
     "chargingbidirectionalsettings",
+    # #2544/#2545/#2556/#2560 — the per-timer ``timer_uuid`` of the 2026-12-15
+    # array dialect (``profile_state_report.profiles.[*].timers.[*].timer_uuid``).
+    # 5.13.1 deliberately kept it Scout-visible under the no-suppression policy,
+    # but once 5.13.1 consumed its mappable siblings it was all that was left, so
+    # each poll filed a "1-2 new field(s)" card (#2556 and #2545 were NOTHING but
+    # this UUID). It differs from the ``open`` leaf above in the one way that
+    # matters here: ``open`` is an unidentified real opening a reporter could
+    # still place on their car, whereas a timer UUID is an opaque key that can
+    # never become a sensor — so repair-skipping it loses no discoverability.
+    # It stays in raw_unmapped_fields and diagnostics (test_1816), so a value
+    # that ever turns addressable is still found. (``profile_uuid`` needs no
+    # entry: 5.13.0's residual per-profile sweep already consumes it, so it never
+    # reaches the Scout.)
+    "timer_uuid",
+    # #1972 (@RWSF74) — ``capacity_measurement_data``, the portal's fuel-tank
+    # level in percent (dictionary-identified; the name is present in
+    # eu_data_dictionary.json). The only car to send it so far is a
+    # battery-electric e-tron S, where the sample is ``1`` — a tank percentage
+    # has no meaning on a car with no tank, so it must NOT become a 1 % fuel
+    # sensor there. Mapping it safely needs one combustion / PHEV report that can
+    # be checked against the car's own gauge, and none has arrived (a tracker
+    # search finds the field only on #1972). Repair-skipped so a BEV stops
+    # nagging for an already-known-useless reading; it stays in
+    # raw_unmapped_fields and #1972 stays open as the combustion-validation
+    # question, so a combustion value is still captured in a user's diagnostics.
+    "capacity_measurement_data",
 })
 # Substring match on the (masked) sample: #1100's UUID annotation rides in the
 # value as ``... (uuid c0bb1348)``; keying on the UUID (not the eu_data_act.open
@@ -196,7 +222,23 @@ _SCOUT_REPAIR_SKIP_LEAVES: frozenset[str] = frozenset({
 # brand-API finding without one) keeps that substring test. The Scout keeps the
 # first sample of a row until the entry is reloaded or Home Assistant restarts
 # (coordinator.py, per_vin.setdefault), so that sample decides.
-_SCOUT_REPAIR_SKIP_UUIDS: frozenset[str] = frozenset({"c0bb1348", "d5dc7c87"})
+_SCOUT_REPAIR_SKIP_UUIDS: frozenset[str] = frozenset({
+    "c0bb1348", "d5dc7c87",
+    # #2341 (@AustrixDev) — the plain ``battery_level`` pair on an ID.7 Tourer
+    # Pro S: ``battery_level.value`` (c1d683ea) and ``battery_level.state``
+    # (e5576502 / fd29e293). These are DISTINCT UUIDs from the mapped traction
+    # SoC ``battery_level_HV`` (ac1108b1 / 2a9de7f7) and from the mapped 12V/aux
+    # battery (bem_level, LvsocValue fa91cac5, voltage_12v), and the UUIDs are
+    # absent from the shipped dictionary, so the name alone cannot say whether a
+    # value of 43 is a charge level, a target or something separate. Keyed by
+    # UUID, NOT the generic ``value`` / ``state`` leaf that many fields share.
+    # The reporter was asked for an app charge-level / target / range comparison
+    # that would settle it; until it arrives the field is genuinely unidentified.
+    # Repair-skipped only — it stays in raw_unmapped_fields, #2341 stays open as
+    # the mapping question, and it never aliases the UUID-grounded
+    # state_of_charge.
+    "c1d683ea", "e5576502", "fd29e293",
+})
 # The keys of the annotation at the end of a masked sample: ``"false (uuid
 # c0bb1348, deadbeef)"`` (mask_value wraps a string in quotes).
 _ANNOTATION_KEYS_RE = re.compile(r"\(uuid ([0-9a-f]{8}(?:, [0-9a-f]{8})*)\)\"?$")
@@ -562,7 +604,14 @@ def ensure_unexpected_keys_issue(
     url = github_issue_url(
         f"[Vehicle Data Scout] {len(findings_list)} new field(s) on {brand_model}",
         body,
-        labels=("vehicle-data-scout", brand),
+        # auto-scout is the label that EXISTS (scout_report.yml declares it, and
+        # it is applied server-side when the form is used); the old
+        # "vehicle-data-scout" matched no repo label, and the "Learn more"
+        # pre-fill bypasses the form so the label was never applied. GitHub also
+        # drops ?labels= for reporters without triage rights, so the real
+        # backstop is .github/workflows/scout-labeler.yml (title-based); this
+        # pre-fill just gets it right for maintainers.
+        labels=("auto-scout",),
     )
 
     ir.async_create_issue(

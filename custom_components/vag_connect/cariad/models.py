@@ -1770,6 +1770,14 @@ class VehicleData:
     next_charging_time: str | None = None
     charging_profiles_count: int | None = None
     charging_profiles: list[dict[str, Any]] = field(default_factory=list)
+    # EU Data Act indexed slots are observations, not the registered-profile
+    # list or an active-profile pointer. Keep the two channels independent.
+    eu_data_act_timer_slots: list[dict[str, int | str | bool]] = field(default_factory=list)
+    eu_data_act_profile_soc: list[dict[str, int]] = field(default_factory=list)
+    eu_data_act_profile_current: list[dict[str, int | str]] = field(default_factory=list)
+    # #2435 — residual per-profile leaves (type, options, uuid, …) the named
+    # EU Data Act profile sensors do not claim; read-only observation only.
+    eu_data_act_profiles: list[dict[str, Any]] = field(default_factory=list)
 
     # v1.15.0 (#35) — Skoda Charging History (mysmob endpoint
     # ``/v1/charging/{vin}/history``). Drives HA Energy Dashboard via
@@ -2424,6 +2432,25 @@ class VehicleData:
     # open question (asked in #1578), which is also why its sensor is
     # MEASUREMENT rather than TOTAL_INCREASING — see sensor.py.
     cyclic_trip_distance_km: float | None = None
+    # v5.15.0 (#2613) — the rest of the cyclic ("since refuelling") trip memory:
+    # the ``cycle_data_*`` siblings of ``cycle_data_mileage`` above, with the
+    # same scalings as the short_term/long_term reads (consumption raw÷10,
+    # range/zero-emission distance 100m→km ×0.1, speed km/h and times raw).
+    cyclic_trip_avg_speed_kmh: float | None = None
+    cyclic_trip_duration_min: int | None = None
+    cyclic_trip_start_mileage_km: int | None = None
+    cyclic_trip_avg_fuel_consumption_l_100km: float | None = None
+    cyclic_trip_avg_electric_consumption_kwh_100km: float | None = None
+    cyclic_trip_avg_aux_consumption_kwh_100km: float | None = None
+    cyclic_trip_avg_gas_consumption_kg_100km: float | None = None
+    cyclic_trip_avg_recuperation_kwh_100km: float | None = None
+    cyclic_trip_range_gain_km: float | None = None
+    cyclic_trip_zero_emission_km: float | None = None
+    # v5.15.0 (#2613) — terminal/ignition status (raw diagnostic strings, e.g.
+    # ``clamp_S_off``).
+    terminal_state: str | None = None
+    terminal_15_state: str | None = None
+    terminal_s_state: str | None = None
     # Trigger info about the last battery-charger update (string, e.g. "other").
     # LOW — disabled-by-default. sensor, diagnostic.
     charger_update_trigger: str | None = None
@@ -2454,6 +2481,20 @@ class VehicleData:
     active_target_soc: str | None = None
     # Details of remaining charge time (free-form string; not the numeric ETA).
     charge_time_display: str | None = None
+    # Separate EU Data Act indexed plug slots (the index is not a port ID).
+    eu_data_act_plug_details: list[dict[str, int | str]] = field(default_factory=list)
+    # Reported per-engine range observations, not the headline range.
+    eu_data_act_cruising_ranges: list[dict[str, int | float | str]] = field(default_factory=list)
+    # EU Data Act consumption_values.[i]: consumption per speed-threshold band,
+    # keyed on the reported speed_threshold_index (the semantic index, not the
+    # array position). The unit of ``consumption`` is undocumented, so no
+    # unit/device_class is derived -- the raw float is surfaced as-is (#2636).
+    eu_data_act_consumption_values: list[dict[str, float | int]] = field(
+        default_factory=list
+    )
+    # consumption_value_type (e.g. CONSUMPTION_VALUE_TYPE_PSD / _REAL) qualifies
+    # the whole consumption_values set; surfaced as context, not its own entity.
+    eu_data_act_consumption_value_type: str | None = None
     # Charging plug1 (primary port) flap / lock / infrastructure states.
     charging_plug1_flap_lock_state: str | None = None
     charging_plug1_flap_state: str | None = None

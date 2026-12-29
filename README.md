@@ -62,6 +62,16 @@ To keep working through Volkswagen's 2026 API changes it speaks **several read c
 
 ---
 
+## Is this the right integration for you?
+
+VW Group cars have more than one Home Assistant integration, and the honest answer is that it depends on what you drive and what you need.
+
+- **One brand, and you want remote control.** A focused, single-brand integration that talks to that brand's own app backend can be the better fit — those often still carry remote commands such as lock, climate and charge that the read-only portal path here cannot.
+- **You're on the EU Data Act portal.** Several integrations are built around that portal now, and they do that one job well.
+- **You want one integration across brands, or the steadiest reading from whatever channels your car exposes.** That is what this one is built for.
+
+Where this integration is different is **breadth and merge**: [six VW Group brands](#brand-status) in one config, with a per-field merge across read channels and a capture-age freshness rule. When one channel lags, a fresher reading from another wins automatically — that is what lets a live `volkswagen.de` value override the slower portal number. The trade-offs are the ones named throughout this README: the EU Data Act portal path runs roughly a quarter-hour behind and carries no remote control. So for a `volkswagen.de`-primary VW the reliability is on par with the single-channel alternatives, while a portal-only car leans on freshness and merge rather than raw speed.
+
 ## Brand status
 
 | Brand | Control | Data | Notes |
@@ -151,6 +161,8 @@ The portal initially serves only a **slice of fields**, and that slice **widens 
 >
 > **If data never starts on a brand-new car (or in some regions — e.g. UK MIB4):** the automatic request can occasionally fail to register (the portal answers `no_request`, or rejects the submission). If the **Portal feed health** sensor stays empty after a day and no data arrives, open the VW data portal in a browser and **create the Custom Data Request / data packages for that car yourself, once** — the integration then reads it normally on the next poll. ([#1227](https://github.com/its-me-prash/vwgroup-connect-ha/issues/1227))
 
+> **EU Data Act portal 2.0.0 (December 2026) — more continuous data, if your car qualifies.** Volkswagen Group Datahub announced version 2.0.0 of the portal, which makes *more* continuous vehicle data available. The extra data is **not** applied to an existing request on its own, and two conditions must hold. The car must be a **single-user vehicle** — one main user, no additional registered users — and you must **end the existing continuous-data subscription and create a new one** at the [portal](https://eu-data-act.vwgroup-datahub.com/). This affects **Continuous Data**, not Historical Data; a new subscription alone is not enough if the single-user condition is not met. Your existing readings keep working without this — it only unlocks the extra fields. For portal-side questions (a subscription that will not deliver, or data still missing after re-creating it) use the portal's own support. ([#465](https://github.com/its-me-prash/vwgroup-connect-ha/issues/465) · [#2678](https://github.com/its-me-prash/vwgroup-connect-ha/issues/2678))
+
 ---
 
 ## What you get
@@ -198,6 +210,28 @@ You can push your car's live data to **[A Better Routeplanner](https://abetterro
 You can also call the **`vag_connect.abrp_send`** service directly (target a device or VIN; the api_key/token come from the options unless you pass them inline).
 
 > 🔒 **Privacy:** the telemetry includes GPS. It only leaves your network when `abrp_send` runs (i.e. when *you* trigger it / enable the blueprint). What we send: state of charge, charging state, GPS, heading, energy + capacity, estimated range, ambient + battery temperature, odometer. What we deliberately **don't** send: anything we can't measure reliably (speed, HV pack voltage/current, state-of-health) — omitted rather than guessed.
+
+---
+
+## Spritmonitor.de charging log (beta)
+
+> 🧪 **Beta — still being proven on the road.** Tested with synthetic sessions and against a local Spritmonitor API, not yet on a real car. If you run it, please report how it went in [#2389](https://github.com/its-me-prash/vwgroup-connect-ha/issues/2389).
+
+Files each finished charging session as an entry in your vehicle's logbook on [Spritmonitor.de](https://www.spritmonitor.de/), the fuel and charging logbook, so you no longer type charges in by hand. **Škoda, SEAT, CUPRA and Porsche** — the brands whose backend reports finished sessions with their energy. Volkswagen and Audi are not supported yet.
+
+**1. On Spritmonitor.de:** have a vehicle with an electricity tank (fuel type *Electricity*), and set its **battery capacity** (*Edit vehicle*) so the charge level can be stored. Then create an API token: *Change password → API Access Tokens → Create new token*.
+
+**2. In Home Assistant:** Integration → **Configure** → tick *Set up the Spritmonitor.de charging log*, paste the token, then pick a car, tick *Send this car's charges* and choose its Spritmonitor vehicle. For a second car, open the step again.
+
+What happens then:
+
+- **One entry per plug-in, about an hour after the cable comes out** (so the backend's session list holds the whole charge). The session's own kWh (marked as the car's figure), the odometer read while the car stood on the cable, the charge level at the end (100 % is a full charge, anything less a partial one with its level), the charging duration and AC/DC.
+- **Only complete sessions.** A session without its energy, or a plug-in the integration saw no odometer for (for example while Home Assistant was off), is skipped and logged, never estimated. If the charge level at the end isn't known reliably (a short stop the car drove off from before the next poll), the charge goes as a partial one without a level: Spritmonitor carries its energy on to the next charge, so your consumption stays right.
+- **No backfill.** Sending starts with the next charge after you switch it on.
+- **Never twice.** Each entry carries a key derived from the plug-in; Spritmonitor stores a resend as the same entry.
+- A refused token is reported once in the log and sending pauses until you enter a new one. Leave the token empty to stop sending for every car.
+
+> 🔒 **Privacy:** sent only for the cars you switch on, to `api.spritmonitor.de` under your own token: date, odometer, energy in kWh, charge level at the end, charging duration and AC/DC. No location, no VIN. See [PRIVACY.md](PRIVACY.md).
 
 ---
 

@@ -690,6 +690,35 @@ def _restore_provenance(
             merged[key] = mine
 
 
+def _restore_last_seen_owner(
+    merged: dict[str, Any], previous: dict[str, Any],
+) -> None:
+    """#1917 — a carried or kept ``last_seen_at`` keeps its recorded owner,
+    but only when that channel answered in this poll.
+
+    The owner tells the stale verdict whether the clock is live or a batch
+    date. It also counts for the connectivity status
+    (``_compute_channel_status`` counts ``field_sources`` entries), so an owner
+    that sent nothing in this poll must not be written back: it would show a
+    silent channel as active. Same rule as ``_keep_recorded_provenance``. When
+    the recorded owner did not answer, the entry is removed rather than left
+    with the fresh poll's owner, which describes a different value; the stale
+    verdict then falls back to the contributor set, as before #1917's change.
+    """
+    owners = previous.get("field_sources")
+    owner = owners.get("last_seen_at") if isinstance(owners, dict) else None
+    channel = merged.get("source_channel")
+    answered = set(channel.split("+")) if isinstance(channel, str) else set()
+    mine = merged.get("field_sources")
+    mine = dict(mine) if isinstance(mine, dict) else {}
+    if isinstance(owner, str) and owner in answered:
+        mine["last_seen_at"] = owner
+    else:
+        mine.pop("last_seen_at", None)
+    if mine or "field_sources" in merged:
+        merged["field_sources"] = mine
+
+
 # #1881 — what the portal fills beside the climate state and what is kept with it.
 _CLIMATE_TRAVELLING_FIELDS: tuple[str, ...] = (
     "climatisation_state", "climatisation_active",
@@ -1203,6 +1232,10 @@ def reconcile(
     for field in CARRY_FORWARD_FIELDS:
         if merged.get(field) is None and previous.get(field) is not None:
             merged[field] = previous[field]
+            if field == "last_seen_at":
+                # #1917 — the owner is the evidence for "live or batch clock"
+                # and travels with the value, not with the poll.
+                _restore_last_seen_owner(merged, previous)
     # #1970 — the electric range's leaf name is the heal's evidence; it
     # travels with a carried value.
     _carry_electric_range_leaf(merged, fresh, previous)
@@ -1686,6 +1719,8 @@ def reconcile(
             f"{merged.get('last_seen_at')}; kept the newer recorded value (#465)"
         )
         merged["last_seen_at"] = previous["last_seen_at"]
+        # #1917 — the kept value keeps its owner too.
+        _restore_last_seen_owner(merged, previous)
 
     # #1881 — never replace a climate reading with an older one. Only an own
     # capture time on both sides counts; equal times change nothing (the
@@ -1742,6 +1777,38 @@ def reconcile(
             if key not in stamps and fresh.get(key) is None and merged.get(key) is not None:
                 stamps[key] = at
         merged["companion_nav_read_at"] = stamps
+
+    # #2353: a positively identified Citigo-e is battery-only; plain Citigo
+    # is not. The official API can put a nickname in the model field, so
+    # that source alone is not a reliable identity. Never discard fresh
+    # conflicting evidence or infer anything from a default False flag.
+    citigo_model = fresh.get("model")
+    citigo_fields = (
+        "fuel_level", "combustion_range_km",
+        "primary_engine_fuel_level_pct", "secondary_engine_fuel_level_pct",
+    )
+    citigo_owners = fresh.get("field_sources") or {}
+    if (
+        fresh.get("is_electric") is True
+        and isinstance(citigo_model, str)
+        and " ".join(citigo_model.casefold().split())
+        in {"citigo-e", "citigo-e iv", "citigoe", "citigoe iv"}
+        and isinstance(citigo_owners, dict)
+        and citigo_owners.get("model") != "skoda_official"
+        and not fresh.get("has_combustion")
+        and not fresh.get("is_hybrid")
+        and all(fresh.get(field) is None for field in citigo_fields)
+    ):
+        stale_fuel = [field for field in citigo_fields if merged.get(field) is not None]
+        if stale_fuel:
+            merged = _drop_fields(merged, stale_fuel)
+            marked = merged.get("field_imported_from_export")
+            if isinstance(marked, list):
+                keep = [field for field in marked if field not in stale_fuel]
+                if keep:
+                    merged["field_imported_from_export"] = keep
+                else:
+                    merged.pop("field_imported_from_export", None)
 
     # #1403 — re-derive the drivetrain flags from the evidence that SURVIVED
     # this merge, because the flags themselves do not survive it.
@@ -1801,6 +1868,7 @@ def reconcile(
     # is not enough: a carried 720 replaced by this poll's 720 is equal and
     # still fresh, so the derived fields are skipped by name.
     _derived = _derive_combustion_headline(merged, previous, fresh, notes)
+    _drop_carried_zero_combustion_range(merged, previous, fresh, notes)
     # #1917 — a carried value says so. Built from the FINAL result, because
     # later rules above can replace a carried value (the energy-derived
     # battery_soc) or take it out: a field counts as carried only if this poll
@@ -1841,6 +1909,81 @@ def reconcile(
     return merged, notes
 
 
+def _drop_carried_zero_combustion_range(
+    merged: dict[str, Any],
+    previous: dict[str, Any],
+    fresh: dict[str, Any],
+    notes: list[str],
+) -> None:
+    """Drop the Tayron's carried 0 when both feeds contradict it (#2072).
+
+    An absent dedicated reading is unknown, not the portal's total. Keep a
+    zero this poll actually delivered, as well as export readings and cars
+    with any high-voltage battery evidence, where total and fuel can differ.
+    """
+    field = "combustion_range_km"
+    if (
+        fresh.get(field) is not None
+        or type(merged.get(field)) not in (int, float)
+        or merged[field] != 0
+        or not merged.get("has_combustion")
+        or any(
+            snapshot.get(flag)
+            for snapshot in (merged, previous)
+            for flag in ("has_battery", "is_hybrid", "is_electric")
+        )
+    ):
+        return
+    imported = merged.get("field_imported_from_export")
+    if isinstance(imported, list) and field in imported:
+        return
+    owners = fresh.get("field_sources")
+    if not isinstance(owners, dict) or owners.get("fuel_level") != "website_authproxy":
+        return
+    for evidence in ("fuel_level", "range_km", "total_range_km"):
+        reading = fresh.get(evidence)
+        if isinstance(reading, bool) or not isinstance(reading, (int, float)) or not reading > 0:
+            return
+    if not all(_is_batch_owned(fresh, key) for key in ("range_km", "total_range_km")):
+        return
+    merged.pop(field, None)
+    _restore_provenance(
+        merged, {}, field, _SOC_PROVENANCE_MAPS + ("field_sources", "ambiguous_fields"),
+    )
+    notes.append(f"{field} was a carried 0 contradicted by both feeds; dropped (#2072)")
+
+
+def _is_batch_owned(snapshot: dict[str, Any], field: str) -> bool:
+    """True when this poll's owner of *field* is a batch source (#2072)."""
+    from ._channel_merge import _BATCH_SOURCES  # noqa: PLC0415
+
+    owners = snapshot.get("field_sources")
+    owner = owners.get(field) if isinstance(owners, dict) else None
+    return isinstance(owner, str) and owner in _BATCH_SOURCES
+
+
+def _own_ts(
+    snapshot: dict[str, Any], field: str, now: datetime, *, borrowed_ok: bool = False,
+) -> datetime | None:
+    """The capture time of *field* when it is the value's own, else None (#2072).
+
+    The portal mapper marks an own time with False in ``field_captured_inherited``;
+    a missing mark or True is a borrowed time. ``borrowed_ok`` is for the live
+    channel, which stamps a block with its own time and writes no mark (only an
+    explicit True disqualifies). A time that does not parse or lies later than
+    ``now`` plus ``SOC_TS_FUTURE_MARGIN_S`` is no evidence either.
+    """
+    ts = snapshot.get("field_captured_ts")
+    marks = snapshot.get("field_captured_inherited")
+    mark = marks.get(field) if isinstance(marks, dict) else None
+    if mark is True or (mark is not False and not borrowed_ok):
+        return None
+    at = _as_aware_dt(ts.get(field)) if isinstance(ts, dict) else None
+    if at is None or (at - now).total_seconds() > SOC_TS_FUTURE_MARGIN_S:
+        return None
+    return at
+
+
 def _derive_combustion_headline(
     merged: dict[str, Any],
     previous: dict[str, Any],
@@ -1854,7 +1997,7 @@ def _derive_combustion_headline(
 
     Runs last, because only here are the carried values and the drivetrain
     evidence of earlier polls known; a single poll cannot tell a combustion car
-    from a plug-in hybrid whose poll lacked the battery fields. Two cases, both
+    from a plug-in hybrid whose poll lacked the battery fields. Three cases, all
     taking the first of ``total_range_km`` and ``combustion_range_km`` above 0
     that THIS poll delivered (never a carried value), with the provenance of the
     field it was copied from:
@@ -1866,15 +2009,28 @@ def _derive_combustion_headline(
        portal's last 760 km for days while volkswagen.de, which has no headline
        for a combustion car, sent the 720 km the app showed.
 
-    Left alone: a headline this poll delivered (other than a 0 in case 1), a
-    headline that was never delivered, a real 0 with an empty or unknown tank,
-    and every car with high-voltage battery evidence in this merge or in the
+    3. a non-zero headline this poll got from the portal (a batch owner) while
+       a live channel (volkswagen.de) delivered a combustion or total range with
+       a capture time of its own, not in the future, that is strictly newer than
+       the portal headline's own capture time. A portal headline WITHOUT a
+       capture time of its own (none, borrowed from a neighbouring entry, not
+       parseable or in the future) loses to such a live reading: the
+       maintainer decided that volkswagen.de wins when the portal time is not
+       its own. When both times are their own, an equal or older live
+       reading changes nothing.
+
+    Left alone: a headline this poll delivered (other than a 0 in case 1 and
+    the portal one in case 3), a headline that was never delivered, a real 0
+    with an empty or unknown tank, and every car with high-voltage battery evidence in this merge or in the
     stored snapshot. Never writes 0. "Delivered by this poll" means present in
     this poll's data, not recently captured: the candidate keeps its own capture
     time, so an old reading stays recognisable. A value from the one-time export
     (#1780) is replaced like a carried one and loses its import mark.
     """
     head = merged.get("range_km")
+    newer_mode = False
+    now = datetime.now(tz=timezone.utc)
+    head_ts: datetime | None = None
     if head == 0:
         fuel = fresh.get("fuel_level")
         if not isinstance(fuel, (int, float)) or isinstance(fuel, bool) or fuel <= 0:
@@ -1886,6 +2042,21 @@ def _derive_combustion_headline(
             why = f"range_km {head} came from the one-time export (#1780)"
         else:
             why = f"range_km {head} was carried from an earlier poll"
+    elif (
+        isinstance(head, (int, float))
+        and not isinstance(head, bool)
+        and head > 0
+        and fresh.get("range_km") is not None
+        and _is_batch_owned(fresh, "range_km")
+    ):
+        # #2072 — the portal's own headline against a live reading's time.
+        newer_mode = True
+        head_ts = _own_ts(fresh, "range_km", now)
+        why = (
+            f"range_km {head} from the portal is "
+            + ("older than" if head_ts is not None else "of unknown age against")
+            + " a live reading"
+        )
     else:
         return frozenset()
     for flag in ("has_battery", "is_hybrid", "is_electric"):
@@ -1895,6 +2066,20 @@ def _derive_combustion_headline(
         val = fresh.get(cand)
         if isinstance(val, bool) or not isinstance(val, (int, float)) or val <= 0:
             continue
+        if newer_mode:
+            from ._channel_merge import (  # noqa: PLC0415
+                never_counts_as_live,
+            )
+            _src = (fresh.get("field_sources") or {}).get(cand)
+            if (
+                not isinstance(_src, str)
+                or _is_batch_owned(fresh, cand)
+                or never_counts_as_live(_src)
+            ):
+                continue
+            cand_ts = _own_ts(fresh, cand, now, borrowed_ok=True)
+            if cand_ts is None or (head_ts is not None and cand_ts <= head_ts):
+                continue
         merged["range_km"] = val
         _amb = merged.get("ambiguous_fields")
         if isinstance(_amb, dict) and "range_km" in _amb:

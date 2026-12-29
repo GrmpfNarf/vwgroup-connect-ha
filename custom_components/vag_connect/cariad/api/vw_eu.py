@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import logging
 import re
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from .._mbb import MbbOperationList
@@ -172,6 +172,93 @@ _BFF_FAIL_STATES = frozenset(
 _BFF_OK_STATES = frozenset(
     {"successful", "succeeded", "success", "completed", "done", "finished"}
 )
+
+# #2367 — a departure-timer time-of-day, e.g. "HH:MM" or the time part of an ISO
+# datetime. Loose on hours (1-2 digits) to match both the recurring "HH:MM" and
+# the split-out time of an ISO single-timer.
+_HHMM_RE = re.compile(r"^\d{1,2}:\d{2}")
+
+
+def _departure_timer_time_of_day(timer: dict[str, Any]) -> str | None:
+    """Local ``"HH:MM"`` departure time from a ``climatisationTimersStatus`` entry.
+
+    #2367 — newer PPE/MEB firmwares (Audi Q6 e-tron, RS e-tron GT) report
+    departure timers only under ``climatisationTimersStatus``, in two shapes:
+
+        recurringTimer: {"targetTime": "HH:MM", "startTime": ...}       (local)
+        singleTimer:    {"targetDateTimeLocal": "...T07:30:00",          (local)
+                         "targetDateTime": "...T06:30:00Z"}              (UTC)
+
+    Returns the DEPARTURE (``target*``) time as local wall-clock, falling back to
+    the start time. The UTC form is converted to HA-local so the shown time
+    matches the car; anything that does not parse yields None, so the field stays
+    null rather than showing a wrong time.
+    """
+    rec = timer.get("recurringTimer")
+    if isinstance(rec, dict):
+        tt = rec.get("targetTime") or rec.get("startTime")
+        if isinstance(tt, str) and _HHMM_RE.match(tt.strip()):
+            return tt.strip()[:5]
+    single = timer.get("singleTimer")
+    if isinstance(single, dict):
+        # Local variants carry no tz ambiguity — take the time-of-day directly.
+        for key in ("targetDateTimeLocal", "startDateTimeLocal"):
+            val = single.get(key)
+            if isinstance(val, str) and "T" in val:
+                tod = val.split("T", 1)[1]
+                if _HHMM_RE.match(tod):
+                    return tod[:5]
+        # UTC variants → convert to HA-local (follows the companion client's
+        # lazy dt_util import; the api layer is otherwise HA-agnostic).
+        for key in ("targetDateTime", "startDateTime"):
+            val = single.get(key)
+            if not isinstance(val, str) or not val.strip():
+                continue
+            try:
+                dt = datetime.fromisoformat(val.strip().replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            try:
+                from homeassistant.util import dt as dt_util  # noqa: PLC0415
+
+                return dt_util.as_local(dt).strftime("%H:%M")
+            except Exception:  # noqa: BLE001
+                return dt.strftime("%H:%M")
+    return None
+
+
+# #2401 (@HWE70) — a charging/settings PUT can 200 and be silently discarded on
+# PPE Audis (Q4 e-tron); it has no pendingrequests entry, so we confirm it by
+# reading the stored setting back. Shorter window than the command poll above:
+# this reads backend state, it does not wait on the car to actuate.
+_SETTINGS_CONFIRM_ATTEMPTS = 4
+_SETTINGS_CONFIRM_SLEEP_S = 2.0
+
+
+def _iso_z_to_dt(value: Any) -> datetime | None:
+    """Parse an ISO-8601 ``Z`` timestamp (carCapturedTimestamp) to an aware dt.
+
+    Returns None for anything that is not a parseable timestamp string, so a
+    caller can treat "no usable timestamp" as "cannot judge freshness".
+    """
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _settings_value_matches(got: Any, expected: Any) -> bool:
+    """True if a read-back setting equals the written value (int-tolerant).
+
+    The backend sometimes returns a numeric setting as a string; compare as
+    ints when both sides parse, else fall back to equality.
+    """
+    gi, ei = safe_int(got), safe_int(expected)
+    if gi is not None and ei is not None:
+        return gi == ei
+    return bool(got == expected)
 
 # v4.7.11 — cap on the per-capability connected_services breakdown so a large
 # capabilities array (scout #144 observed 54 items) can't bloat the diagnostic
@@ -551,6 +638,13 @@ class VWEUClient(CariadBaseClient):
         # ``get_vehicles``) and ``command_wake``'s MBB fallback.
         from .._home_region import HomeRegionCache  # noqa: PLC0415
         self._home_region_cache: HomeRegionCache = HomeRegionCache()
+        # #2756 (@TheCableGuy99) — how many pendingrequests polls the command
+        # confirm loop runs before reporting unconfirmed. Default is the fixed
+        # 10 (x 3 s = 30 s); the coordinator raises it from the user's seconds
+        # option (CONF_CONFIRM_TIMEOUT_S) for cars that wake slowly. Read in
+        # ``_await_bff_command`` via getattr so a test that builds the client with
+        # ``__new__`` (bypassing this init) falls back to the module default.
+        self._confirm_attempts: int = _BFF_CONFIRM_ATTEMPTS
 
     def _base_for_vin(self, vin: str) -> str:
         """v2.1.0 — return per-VIN base URL or default ``_BASE``.
@@ -648,7 +742,7 @@ class VWEUClient(CariadBaseClient):
                     "while to propagate before the car reappears — your login is "
                     "fine, so this is not a credentials problem."
                 )
-            return vins
+            return cast(list[str], vins)
 
         # v2.15.0 — durable MBB strategy: the token-based CARIAD garage is
         # dead/attestation-gated for VW EU, so enumerate VINs via the legacy
@@ -3463,8 +3557,11 @@ class VWEUClient(CariadBaseClient):
         request_id = _bff_request_id(resp)
         if not request_id:
             return
+        # #2756 — poll count comes from the per-entry confirm timeout the
+        # coordinator set (getattr fallback for __new__ test clients).
+        attempts = getattr(self, "_confirm_attempts", _BFF_CONFIRM_ATTEMPTS)
         saw_in_progress = False
-        for _ in range(_BFF_CONFIRM_ATTEMPTS):
+        for _ in range(attempts):
             await asyncio.sleep(_BFF_CONFIRM_SLEEP_S)
             try:
                 pend = await self._get(
@@ -3506,10 +3603,71 @@ class VWEUClient(CariadBaseClient):
             raise VehicleCommandError(
                 "command",
                 "the vehicle did not confirm the command within "
-                f"{int(_BFF_CONFIRM_ATTEMPTS * _BFF_CONFIRM_SLEEP_S)}s "
+                f"{int(attempts * _BFF_CONFIRM_SLEEP_S)}s "
                 "(it may be asleep or unreachable)",
             )
         return  # never listed → keep the old optimistic-accept behaviour
+
+    async def _confirm_charging_setting(
+        self, vin: str, field: str, expected: Any, command_name: str,
+    ) -> None:
+        """Read charging/settings back and raise if the write was discarded.
+
+        #2401 (@HWE70) — on PPE Audis (Q4 e-tron, 2026) the CARIAD BFF
+        200-accepts a ``charging/settings`` PUT and silently discards it about
+        half the time: a later capture carries the OLD value (@HWE70 measured a
+        fresh ``carCapturedTimestamp`` with the unchanged ``targetSOC_pct``), so
+        the timestamp is not the signal — the field value is. A settings PUT has
+        no ``requests`` entry, so ``_await_bff_command`` cannot see it.
+
+        Bounded, non-blocking read-back of
+        ``charging.chargingSettings.value.<field>``:
+
+        * the value reaches ``expected``                   → confirmed, return
+        * a capture NEWER than the first read still shows the old value
+          (@HWE70's exact discard signature)               → VehicleCommandError
+          (the coordinator's optimistic revert fires and the UI shows it did not
+          take)
+        * otherwise — unreadable, or the value stayed old with no fresh capture
+          to prove a discard within the window             → return silently
+
+        The silent branch is deliberately conservative: reporting a write as
+        failed when it has merely not propagated yet would be worse than the
+        pre-2401 blind accept. It never blocks the event loop and is never worse
+        than the old behaviour.
+        """
+        base = self._base_for_vin(vin)
+        url = f"{base}/vehicle/v1/vehicles/{vin}/selectivestatus"
+        baseline_ts: datetime | None = None
+        for attempt in range(_SETTINGS_CONFIRM_ATTEMPTS):
+            if attempt:
+                await asyncio.sleep(_SETTINGS_CONFIRM_SLEEP_S)
+            try:
+                raw = await self._get(url, params={"jobs": "charging"})
+            except Exception:  # noqa: BLE001
+                return  # read unavailable → keep the old (accept) behaviour
+            got = self._val(raw, "charging", "chargingSettings", "value", field)
+            if got is not None and _settings_value_matches(got, expected):
+                return  # the write landed
+            ts = _iso_z_to_dt(
+                self._val(
+                    raw, "charging", "chargingSettings", "value",
+                    "carCapturedTimestamp",
+                )
+            )
+            if baseline_ts is None:
+                baseline_ts = ts
+            elif ts is not None and ts > baseline_ts and got is not None:
+                # A fresh capture that STILL carries the old value: the write was
+                # taken and discarded (not a stale snapshot, not propagation lag).
+                raise VehicleCommandError(
+                    command_name,
+                    "the vehicle accepted the charging setting but did not "
+                    "apply it (a fresh reading still shows the previous value). "
+                    "The CARIAD backend discards some charging-setting writes on "
+                    "this vehicle — try again, or use the official app.",
+                )
+        return  # not verifiable within the window → old optimistic-accept
 
     async def _post_command_with_fallback_paths(
         self,
@@ -3623,6 +3781,12 @@ class VWEUClient(CariadBaseClient):
             put_body={"targetSOC_pct": target},
             post_body={"targetSOC_pct": target},
             command_name="set_target_soc",
+        )
+        # #2401 (@HWE70) — the PUT can 200 and be silently discarded on PPE
+        # Q4 e-tron; read the stored target back and fail loudly on a confirmed
+        # discard instead of reporting a false OK.
+        await self._confirm_charging_setting(
+            vin, "targetSOC_pct", int(target), "set_target_soc",
         )
 
     async def command_set_climate_temperature(self, vin: str, temp_c: float) -> None:
@@ -4010,6 +4174,51 @@ class VWEUClient(CariadBaseClient):
             trip, key, final, unit_key="averageElectricConsumption",
         )
 
+    def _trip_consumption(
+        self, trip: dict[str, Any], final: bool, distance_km: float | None,
+    ) -> dict[str, float]:
+        """The consumption averages and energy totals one trip carries (#1805).
+
+        Used for the last trip and for every entry of the trip list, so the
+        two cannot drift: same field names, same unit handling (``final``, a
+        declared unit, the divide-by-ten of the older address, #2136).
+        Returns only what the trip carries or what follows from it: ``avg_fuel``
+        (l/100 km), ``avg_electric`` (kWh/100 km), ``total_fuel`` (l),
+        ``total_electric`` (kWh). A total the trip does not carry is derived as
+        average * distance / 100 from the same trip, and only when both exist.
+        """
+        out: dict[str, float] = {}
+        avg_fuel = self._trip_average(trip, "averageFuelConsumption", final)
+        if avg_fuel is not None:
+            out["avg_fuel"] = avg_fuel
+        avg_elec = self._trip_electric_average(trip, final)
+        if avg_elec is not None:
+            out["avg_electric"] = avg_elec
+        # v2.10.0 Group A - per-trip totals. CARIAD BFF firmware ships these
+        # directly under several key names; the canonical name is tried first
+        # and a total is derived ONLY when no direct field is present, so a
+        # backend-supplied total is never overwritten by a derived one.
+        total_fuel = (
+            trip.get("totalFuelConsumption_l")
+            or trip.get("totalFuelConsumption_L")
+            or trip.get("totalFuelConsumption")
+            or trip.get("fuelConsumption_l")
+        )
+        if isinstance(total_fuel, (int, float)):
+            out["total_fuel"] = float(total_fuel)
+        elif avg_fuel is not None and distance_km is not None:
+            out["total_fuel"] = round(avg_fuel * distance_km / 100.0, 2)
+        total_elec = (
+            trip.get("totalElectricConsumption_kwh")
+            or trip.get("totalElectricEngineConsumption_kwh")
+            or trip.get("totalElectricConsumption")
+        )
+        if isinstance(total_elec, (int, float)):
+            out["total_electric"] = float(total_elec)
+        elif avg_elec is not None and distance_km is not None:
+            out["total_electric"] = round(avg_elec * distance_km / 100.0, 2)
+        return out
+
     def _parse_trip_statistics(
         self,
         d: VehicleData,
@@ -4056,50 +4265,15 @@ class VWEUClient(CariadBaseClient):
                     d.last_trip_avg_speed_kmh = float(avg_speed)
                 # #2136: tenths on the older address, final units on the app's.
                 final = isinstance(short_term, dict) and short_term.get("units") == "final"
-                avg_fuel = self._trip_average(last, "averageFuelConsumption", final)
-                if avg_fuel is not None:
-                    d.last_trip_avg_fuel_consumption_l_100km = avg_fuel
-                avg_elec = self._trip_electric_average(last, final)
-                if avg_elec is not None:
-                    d.last_trip_avg_electric_consumption_kwh_100km = avg_elec
-                # v2.10.0 Group A - per-trip totals. CARIAD BFF firmware
-                # ships these directly under several key names; we try
-                # the canonical name first and derive from
-                # avg * distance / 100 ONLY when no direct field is
-                # present, so a backend-supplied total is never
-                # overwritten by a derived one. field-name variants
-                # tried defensively.
-                total_fuel = (
-                    last.get("totalFuelConsumption_l")
-                    or last.get("totalFuelConsumption_L")
-                    or last.get("totalFuelConsumption")
-                    or last.get("fuelConsumption_l")
-                )
-                if isinstance(total_fuel, (int, float)):
-                    d.last_trip_total_fuel_consumption_l = float(total_fuel)
-                elif (
-                    d.last_trip_avg_fuel_consumption_l_100km is not None
-                    and d.last_trip_distance_km is not None
-                ):
-                    d.last_trip_total_fuel_consumption_l = round(
-                        d.last_trip_avg_fuel_consumption_l_100km
-                        * d.last_trip_distance_km / 100.0, 2,
-                    )
-                total_elec = (
-                    last.get("totalElectricConsumption_kwh")
-                    or last.get("totalElectricEngineConsumption_kwh")
-                    or last.get("totalElectricConsumption")
-                )
-                if isinstance(total_elec, (int, float)):
-                    d.last_trip_total_electric_consumption_kwh = float(total_elec)
-                elif (
-                    d.last_trip_avg_electric_consumption_kwh_100km is not None
-                    and d.last_trip_distance_km is not None
-                ):
-                    d.last_trip_total_electric_consumption_kwh = round(
-                        d.last_trip_avg_electric_consumption_kwh_100km
-                        * d.last_trip_distance_km / 100.0, 2,
-                    )
+                cons = self._trip_consumption(last, final, d.last_trip_distance_km)
+                if "avg_fuel" in cons:
+                    d.last_trip_avg_fuel_consumption_l_100km = cons["avg_fuel"]
+                if "avg_electric" in cons:
+                    d.last_trip_avg_electric_consumption_kwh_100km = cons["avg_electric"]
+                if "total_fuel" in cons:
+                    d.last_trip_total_fuel_consumption_l = cons["total_fuel"]
+                if "total_electric" in cons:
+                    d.last_trip_total_electric_consumption_kwh = cons["total_electric"]
                 ts = last.get("tripEndTimestamp")
                 if isinstance(ts, str):
                     d.last_trip_timestamp = ts
@@ -4115,16 +4289,34 @@ class VWEUClient(CariadBaseClient):
                 if isinstance(reset_ts, str):
                     d.last_trip_reset_at = reset_ts
             # Recent trips for extra_state_attributes: keep small.
+            final = isinstance(short_term, dict) and short_term.get("units") == "final"
             recent: list[dict[str, Any]] = []
             for trip in short[:5]:
                 if not isinstance(trip, dict):
                     continue
-                recent.append({
+                row: dict[str, Any] = {
                     "timestamp": trip.get("tripEndTimestamp"),
                     "distance_km": trip.get("mileage_km"),
                     "duration_min": trip.get("travelTime"),
                     "avg_speed_kmh": trip.get("averageSpeed_kmph"),
-                })
+                }
+                # #1805: the consumption and energy of each listed trip, only
+                # when the entry carries them. The averages use the key names
+                # of the older tripstatistics route's ``recent_trips``
+                # (coordinator.py); the totals follow ``last_trip_total_*``.
+                tmil = trip.get("mileage_km")
+                cons = self._trip_consumption(
+                    trip, final, float(tmil) if isinstance(tmil, (int, float)) else None,
+                )
+                for src, dst in (
+                    ("avg_fuel", "avg_fuel_l_100km"),
+                    ("avg_electric", "avg_electric_kwh_100km"),
+                    ("total_fuel", "total_fuel_l"),
+                    ("total_electric", "total_electric_kwh"),
+                ):
+                    if src in cons:
+                        row[dst] = cons[src]
+                recent.append(row)
             d.recent_trips = recent
 
         # ---- longTerm: lifetime cumulative ----
@@ -5013,6 +5205,20 @@ class VWEUClient(CariadBaseClient):
         ac_ampere_int = safe_int(ac_ampere)
         if ac_ampere_int is not None:
             d.charge_max_ac_ampere = ac_ampere_int
+        elif isinstance(ac_ampere, str):
+            # #2400 (@HWE70) — PPE/MEB cars (Q4/Q6 e-tron) report
+            # ``maxChargeCurrentAC`` as a STRING enum ("maximum"/"reduced"), not
+            # amps, so ``safe_int`` dropped it and the value never surfaced on the
+            # BFF path. Feed the read-only ``max_charge_current_ac`` diagnostic
+            # sensor the SAME upper token the EU Data Act portal and the companion
+            # channel already write (#2198), so the three agree. Read-only on this
+            # path: the numeric entity stays unknown (correct on an enum-only car)
+            # and no write is sent on an unverified body.
+            tok = ac_ampere.strip().upper()
+            # Only a short alphabetic token is a plausible enum; guard against a
+            # junk or overlong value from the untrusted backend reaching the state.
+            if tok and len(tok) <= 32 and tok.replace("_", "").isalpha():
+                d.max_charge_current_ac = tok
 
         # v2.10.0 Group A - Born MY24+ AC connector auto-release.
         # Field-name variants tried defensively. The boolean flag
@@ -6134,25 +6340,53 @@ class VWEUClient(CariadBaseClient):
             raw, "climatisationTimers", "climatisationTimersStatus",
             "value", "timers",
         ) or []
-        # v2.3.0 — scout #264 (Audi moltke69 2026-05-19): newer
-        # Cariad-BFF firmware restructured the timers under a unified
-        # ``departureTimers`` parent block with separate ``charging``
-        # and ``climatisation`` sub-statuses. moltke69's scout shows
-        # ``departureTimers.climatisationTimersStatus.value.timers``
-        # with ``[1 items]`` — same shape as the older
-        # ``climatisationTimers.*`` path, just relocated. Try the new
-        # location as fallback when the legacy path is empty so users
-        # on newer firmware still get a populated count.
+        # v2.3.0 — scout #264 (Audi moltke69 2026-05-19): newer Cariad-BFF
+        # firmware moved the timers under a unified ``departureTimers`` parent
+        # block with separate ``charging`` and ``climatisation`` sub-statuses.
+        # Read that block on its own, so its list can feed the departure fields
+        # (#2367) without the LEGACY climatisation list ever doing so (#2639).
+        departure_block_timers: list[dict[str, Any]] = v(
+            raw, "departureTimers", "climatisationTimersStatus",
+            "value", "timers",
+        ) or []
+        # The climate COUNT may still come from either climatisation list — the
+        # legacy path first, else the departure block's climatisation sub-status
+        # (both are climatisation semantics for the count).
         if not clim_timers:
-            clim_timers = v(
-                raw, "departureTimers", "climatisationTimersStatus",
-                "value", "timers",
-            ) or []
+            clim_timers = departure_block_timers
         if clim_timers:
             d.climate_timer_enabled_count = sum(
                 1 for t in clim_timers
                 if isinstance(t, dict) and t.get("enabled") is True
             )
+        # #2367 — on PPE/MEB firmwares (Audi Q6 e-tron) the departure timers can
+        # live ONLY under ``departureTimers.climatisationTimersStatus``, so the
+        # departureTimersStatus loop above left departure_timer_N null. Fill them
+        # from THAT block, keyed by each timer's own id (ids need not be 1..3
+        # contiguous — @janborc's Q6 reports 1 and 3).
+        #
+        # #2639 — but ONLY from the departure block, NEVER from the legacy
+        # ``climatisationTimers.*`` list, which carries climatisation timers, not
+        # departure timers. On MEB cars without a departureTimersStatus (Audi Q4
+        # e-tron, @HWE70) the legacy list is present and was being mislabelled
+        # into the departure fields (a 07:00Z climate timer shown as an 08:00
+        # departure). A legacy-path list is climate; absent departure data stays
+        # None, never a copy. READ-ONLY: no car write; the settable
+        # departure-timer entity stays capability-gated as before.
+        if not timers and departure_block_timers:
+            for timer in departure_block_timers:
+                if not isinstance(timer, dict):
+                    continue
+                tid = timer.get("id")
+                if tid not in (1, 2, 3):
+                    continue
+                setattr(
+                    d, f"departure_timer_{tid}_enabled",
+                    bool(timer.get("enabled", False)),
+                )
+                tod = _departure_timer_time_of_day(timer)
+                if tod is not None:
+                    setattr(d, f"departure_timer_{tid}_time", tod)
 
         # ── Parking position ──────────────────────────────────────────────────
         # v1.27.1 hotfix: Cariad-BFF ``/vehicle/v1/vehicles/{vin}/parkingposition``
