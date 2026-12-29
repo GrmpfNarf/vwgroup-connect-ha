@@ -36,7 +36,7 @@ from homeassistant.const import (
     UnitOfVolume,
 )
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .coordinator import VagConnectCoordinator
 from .entity_base import VagConnectEntity, register_dynamic_spawner
@@ -2128,6 +2128,44 @@ SENSOR_DESCRIPTIONS: tuple[VagSensorDescription, ...] = (
         suggested_display_precision=0,
         condition="electric",
     ),
+    VagSensorDescription(
+        key="eu_data_act_timer_slots",
+        translation_key="eu_data_act_timer_slots",
+        data_key="eu_data_act_timer_slots",
+        icon="mdi:timer-outline",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        suggested_display_precision=0,
+        condition="electric",
+    ),
+    # #2435 — count of EU Data Act slots with reported SoC limits, not
+    # the number of registered charging profiles. Values are read-only attrs.
+    VagSensorDescription(
+        key="eu_data_act_profile_soc",
+        translation_key="eu_data_act_profile_soc",
+        data_key="eu_data_act_profile_soc",
+        icon="mdi:battery-charging",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        suggested_display_precision=0,
+        condition="electric",
+    ),
+    VagSensorDescription(
+        key="eu_data_act_profile_current",
+        translation_key="eu_data_act_profile_current",
+        data_key="eu_data_act_profile_current",
+        icon="mdi:current-ac",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        suggested_display_precision=0,
+        condition="electric",
+    ),
+    VagSensorDescription(
+        key="eu_data_act_profiles",
+        translation_key="eu_data_act_profiles",
+        data_key="eu_data_act_profiles",
+        icon="mdi:car-cog",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        suggested_display_precision=0,
+        condition="electric",
+    ),
     # v1.17.1 (Bruno seq 10/11) — SEAT/CUPRA Battery Care read-only.
     # Two thin OLA endpoints surface battery-care mode + target SoC.
     # Skoda has equivalent under different paths (covered v1.15.0 cap-id
@@ -3234,7 +3272,9 @@ SENSOR_DESCRIPTIONS: tuple[VagSensorDescription, ...] = (
         translation_key="last_trip_total_fuel_consumption_l",
         data_key="last_trip_total_fuel_consumption_l",
         native_unit_of_measurement="L",
-        device_class=SensorDeviceClass.VOLUME,
+        # #2304 - the volume device_class allows only total/total_increasing,
+        # so Home Assistant logged a warning for this measurement. Per-trip
+        # amount, like the electric twin below: no device_class, keep L.
         state_class=SensorStateClass.MEASUREMENT,
         icon="mdi:gas-station",
         suggested_display_precision=2,
@@ -3611,6 +3651,155 @@ SENSOR_DESCRIPTIONS: tuple[VagSensorDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
         icon="mdi:counter",
         suggested_display_precision=0,
+    ),
+    # v5.15.0 (#2613) — the rest of the cyclic ("since refuelling") trip memory.
+    # Siblings of cyclic_trip_distance_km above; same units as the last_trip_* /
+    # lifetime_* reads. Diagnostic + disabled-by-default (opt-in secondary data).
+    VagSensorDescription(
+        key="cyclic_trip_avg_speed_kmh",
+        translation_key="cyclic_trip_avg_speed_kmh",
+        data_key="cyclic_trip_avg_speed_kmh",
+        native_unit_of_measurement=UnitOfSpeed.KILOMETERS_PER_HOUR,
+        device_class=SensorDeviceClass.SPEED,
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:speedometer",
+        suggested_display_precision=0,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
+    ),
+    VagSensorDescription(
+        key="cyclic_trip_duration_min",
+        translation_key="cyclic_trip_duration_min",
+        data_key="cyclic_trip_duration_min",
+        native_unit_of_measurement=UnitOfTime.MINUTES,
+        device_class=SensorDeviceClass.DURATION,
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:map-clock-outline",
+        suggested_display_precision=0,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
+    ),
+    VagSensorDescription(
+        key="cyclic_trip_start_mileage_km",
+        translation_key="cyclic_trip_start_mileage_km",
+        data_key="cyclic_trip_start_mileage_km",
+        native_unit_of_measurement=UnitOfLength.KILOMETERS,
+        device_class=SensorDeviceClass.DISTANCE,
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:counter",
+        suggested_display_precision=0,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
+    ),
+    VagSensorDescription(
+        key="cyclic_trip_avg_fuel_consumption_l_100km",
+        translation_key="cyclic_trip_avg_fuel_consumption_l_100km",
+        data_key="cyclic_trip_avg_fuel_consumption_l_100km",
+        native_unit_of_measurement="L/100 km",
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:gas-station",
+        suggested_display_precision=1,
+        condition="combustion",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
+    ),
+    VagSensorDescription(
+        key="cyclic_trip_avg_electric_consumption_kwh_100km",
+        translation_key="cyclic_trip_avg_electric_consumption_kwh_100km",
+        data_key="cyclic_trip_avg_electric_consumption_kwh_100km",
+        native_unit_of_measurement="kWh/100 km",
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:lightning-bolt",
+        suggested_display_precision=1,
+        condition="electric",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
+    ),
+    VagSensorDescription(
+        key="cyclic_trip_avg_aux_consumption_kwh_100km",
+        translation_key="cyclic_trip_avg_aux_consumption_kwh_100km",
+        data_key="cyclic_trip_avg_aux_consumption_kwh_100km",
+        native_unit_of_measurement="kWh/100 km",
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:fan",
+        suggested_display_precision=1,
+        condition="electric",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
+    ),
+    VagSensorDescription(
+        key="cyclic_trip_avg_gas_consumption_kg_100km",
+        translation_key="cyclic_trip_avg_gas_consumption_kg_100km",
+        data_key="cyclic_trip_avg_gas_consumption_kg_100km",
+        native_unit_of_measurement="kg/100 km",
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:gas-cylinder",
+        suggested_display_precision=1,
+        condition="combustion",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
+    ),
+    VagSensorDescription(
+        key="cyclic_trip_avg_recuperation_kwh_100km",
+        translation_key="cyclic_trip_avg_recuperation_kwh_100km",
+        data_key="cyclic_trip_avg_recuperation_kwh_100km",
+        native_unit_of_measurement="kWh/100 km",
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:battery-plus-variant",
+        suggested_display_precision=1,
+        condition="electric",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
+    ),
+    VagSensorDescription(
+        key="cyclic_trip_range_gain_km",
+        translation_key="cyclic_trip_range_gain_km",
+        data_key="cyclic_trip_range_gain_km",
+        native_unit_of_measurement=UnitOfLength.KILOMETERS,
+        device_class=SensorDeviceClass.DISTANCE,
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:map-marker-distance",
+        suggested_display_precision=1,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
+    ),
+    VagSensorDescription(
+        key="cyclic_trip_zero_emission_km",
+        translation_key="cyclic_trip_zero_emission_km",
+        data_key="cyclic_trip_zero_emission_km",
+        native_unit_of_measurement=UnitOfLength.KILOMETERS,
+        device_class=SensorDeviceClass.DISTANCE,
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:leaf",
+        suggested_display_precision=1,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
+    ),
+    # #2613 — terminal/ignition status (raw diagnostic strings; no fixed enum
+    # set, so plain string sensors) and the parking-start timestamp.
+    VagSensorDescription(
+        key="terminal_state",
+        translation_key="terminal_state",
+        data_key="terminal_state",
+        icon="mdi:car-key",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
+    ),
+    VagSensorDescription(
+        key="terminal_15_state",
+        translation_key="terminal_15_state",
+        data_key="terminal_15_state",
+        icon="mdi:key-variant",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
+    ),
+    VagSensorDescription(
+        key="terminal_s_state",
+        translation_key="terminal_s_state",
+        data_key="terminal_s_state",
+        icon="mdi:power-standby",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
     ),
     # LOW — odometer at window start. Disabled-by-default.
     VagSensorDescription(
@@ -4105,6 +4294,35 @@ SENSOR_DESCRIPTIONS: tuple[VagSensorDescription, ...] = (
         condition="electric",
         entity_category=EntityCategory.DIAGNOSTIC,
         entity_registry_enabled_default=False,
+    ),
+    VagSensorDescription(
+        key="eu_data_act_cruising_ranges",
+        translation_key="eu_data_act_cruising_ranges",
+        data_key="eu_data_act_cruising_ranges",
+        icon="mdi:map-marker-distance",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        suggested_display_precision=0,
+    ),
+    VagSensorDescription(
+        key="eu_data_act_plug_details",
+        translation_key="eu_data_act_plug_details",
+        data_key="eu_data_act_plug_details",
+        icon="mdi:ev-plug-type2",
+        condition="electric",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        suggested_display_precision=0,
+    ),
+    VagSensorDescription(
+        # #2636 — EU Data Act consumption_values.[i]: count of reported
+        # speed-threshold consumption bands. Detail (per-band consumption keyed
+        # on speed_threshold_index, plus consumption_value_type) is in the
+        # attributes. No unit/device_class: the unit is undocumented.
+        key="eu_data_act_consumption_values",
+        translation_key="eu_data_act_consumption_values",
+        data_key="eu_data_act_consumption_values",
+        icon="mdi:chart-bell-curve-cumulative",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        suggested_display_precision=0,
     ),
     VagSensorDescription(
         key="charging_plug1_flap_lock_state",
@@ -4820,6 +5038,10 @@ _DATA_PRESENT_REQUIRED: frozenset[str] = frozenset({
     "active_charging_profile_target_soc_pct",
     "next_charging_time",
     "charging_profiles_count",
+    "eu_data_act_timer_slots",
+    "eu_data_act_profile_soc",
+    "eu_data_act_profile_current",
+    "eu_data_act_profiles",
     # v1.17.1 (Bruno seq 11) — SEAT/CUPRA battery-care target SoC.
     # Field stays None for non-OLA brands and for accounts where
     # battery-care isn't supported / configured.
@@ -5173,11 +5395,30 @@ _DATA_PRESENT_REQUIRED: frozenset[str] = frozenset({
     # no phantom entity.
     "climatisation_duration_raw",
     "cyclic_trip_distance_km",
+    # #2613 — cyclic ("since refuelling") trip siblings + terminal status.
+    "cyclic_trip_avg_speed_kmh",
+    "cyclic_trip_duration_min",
+    "cyclic_trip_start_mileage_km",
+    "cyclic_trip_avg_fuel_consumption_l_100km",
+    "cyclic_trip_avg_electric_consumption_kwh_100km",
+    "cyclic_trip_avg_aux_consumption_kwh_100km",
+    "cyclic_trip_avg_gas_consumption_kg_100km",
+    "cyclic_trip_avg_recuperation_kwh_100km",
+    "cyclic_trip_range_gain_km",
+    "cyclic_trip_zero_emission_km",
+    "terminal_state",
+    "terminal_15_state",
+    "terminal_s_state",
     # v2.15.3 (#518) — EU-Data-Act charging-detail string family. Junk
     # sentinels dropped to None at the parser → single-port cars never get a
     # plug2 entity; non-EU-Data-Act channels never ship the keys → no phantom.
     "active_target_soc",
     "charge_time_display",
+    "eu_data_act_cruising_ranges",
+    "eu_data_act_plug_details",
+    # #2636 — consumption bands ship only on 2026-12-15 array-dialect cars;
+    # empty list elsewhere → no phantom count entity.
+    "eu_data_act_consumption_values",
     "charging_plug1_flap_lock_state",
     "charging_plug1_flap_state",
     "charging_plug1_infrastructure_state",
@@ -5414,6 +5655,92 @@ class VagAppRequestStatusSensor(VagConnectEntity, SensorEntity):
         }
 
 
+_ADDON_STATUS_OPTIONS = [
+    "connected",
+    "pairing",
+    "needs_address",
+    "pairing_failed",
+    "starting",
+    "adb_error",
+    "waiting_for_phone",
+    "unreachable",
+]
+
+
+def _companion_addon_status_value(health: dict[str, Any] | None) -> str | None:
+    """#968 — derive the one-line add-on status from its /health phases.
+
+    ``None`` before the first probe; ``"unreachable"`` when the probe failed
+    (``{"unreachable": True}``). Otherwise a precedence over the sanitised
+    phases: connected wins, then the pairing lifecycle, then the adb-server
+    bring-up, falling back to "waiting for a phone". Returns ``None`` for an
+    unrecognised shape so the enum sensor shows unknown rather than a bad state.
+    """
+    if not isinstance(health, dict):
+        return None
+    if health.get("unreachable"):
+        return "unreachable"
+    if health.get("connected"):
+        return "connected"
+    pairing = health.get("pairing_phase")
+    if pairing in ("waiting", "pairing"):
+        return "pairing"
+    if pairing in ("ambiguous", "paired_needs_manual_address"):
+        return "needs_address"
+    if pairing in ("failed", "timeout", "expired", "needs_fresh_request"):
+        return "pairing_failed"
+    adb = health.get("adb_server_phase")
+    if adb == "starting" or health.get("connection_phase") in (
+        "waiting_for_adb_server",
+        "awaiting_device",
+    ):
+        return "starting"
+    if adb in ("failed", "timeout"):
+        return "adb_error"
+    # The add-on is up and answered, but no phone is connected and nothing is
+    # mid-pairing — the resting state between pairing and a connected phone.
+    return "waiting_for_phone"
+
+
+class VagCompanionAddonStatusSensor(VagConnectEntity, SensorEntity):
+    """#968 — the ADB Bridge add-on's status, from its /health phases.
+
+    One line to watch while pairing a phone from Home Assistant. It stays
+    available even while the car read fails — an unpaired add-on answers
+    /health but has no phone, which is exactly when the user needs to see the
+    pairing phase. Only the add-on's own phase names are shown; never an IP,
+    serial, token or pairing code (``health`` already keeps those out).
+    """
+
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = _ADDON_STATUS_OPTIONS
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_translation_key = "companion_addon_status"
+    _attr_icon = "mdi:cellphone-link"
+    _stay_available_on_poll_failure = True
+
+    def __init__(self, coordinator: VagConnectCoordinator, vin: str) -> None:
+        super().__init__(coordinator, vin, "companion_addon_status")
+
+    @property
+    def native_value(self) -> str | None:
+        value = _companion_addon_status_value(self.coordinator.companion_addon_status)
+        return value if value in self._attr_options else None
+
+    def _platform_attributes(self) -> dict[str, Any] | None:
+        health = self.coordinator.companion_addon_status
+        if not isinstance(health, dict) or health.get("unreachable"):
+            return None
+        return {
+            "connected": health.get("connected"),
+            "pairing_phase": health.get("pairing_phase"),
+            "connection_phase": health.get("connection_phase"),
+            "adb_server_phase": health.get("adb_server_phase"),
+            "selection_phase": health.get("selection_phase"),
+            "token_required": health.get("token_required"),
+        }
+
+
 class VagCompanionChargeModeSensor(VagConnectEntity, SensorEntity):
     """The charge mode the Volkswagen app shows, read-only (companion).
 
@@ -5456,7 +5783,7 @@ _COMPANION_READ_OF_HELD = frozenset({"target_temperature"})
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: ConfigEntry,
-    async_add_entities: AddEntitiesCallback,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Sensor-Entities einrichten.
 
@@ -5491,6 +5818,19 @@ async def async_setup_entry(
         coordinator.is_companion()
         and not coordinator.is_read_only()
         and preset_can_sync(brand)
+    )
+    # #968 — only an entry that reaches the phone through the ADB Bridge add-on
+    # has an add-on to report on. Read the entry data directly (a real-valued
+    # term, like the other companion gates use) so this never fires on a bare
+    # MagicMock coordinator in the setup tests.
+    from .const import (  # noqa: PLC0415
+        CONF_COMPANION_USE_ADDON,
+        is_companion_entry_data,
+    )
+
+    _entry_data = getattr(coordinator.entry, "data", None)
+    uses_addon = is_companion_entry_data(_entry_data) and bool(
+        isinstance(_entry_data, dict) and _entry_data.get(CONF_COMPANION_USE_ADDON)
     )
 
     def _registered_here(vin: str, key: str) -> bool:
@@ -5633,6 +5973,8 @@ async def async_setup_entry(
                 entities.append(ReporterSensor(coordinator, vin, desc))
             elif desc.key == "raw_api_fields":
                 entities.append(VagRawApiFieldsSensor(coordinator, vin, desc))
+            elif desc.key == "equipment_count":
+                entities.append(VagEquipmentCountSensor(coordinator, vin, desc))
             else:
                 entities.append(VagConnectSensor(coordinator, vin, desc))
 
@@ -5643,6 +5985,8 @@ async def async_setup_entry(
             entities.append(VagLastVehicleSyncSensor(coordinator, vin))
         if syncs_vehicle:
             entities.append(VagAppRequestStatusSensor(coordinator, vin))
+        if uses_addon:
+            entities.append(VagCompanionAddonStatusSensor(coordinator, vin))
         if reads_sync_line and vehicle.get("has_battery") and not (
             coordinator.command_method_available("command_set_charge_mode")
         ):
@@ -5795,12 +6139,44 @@ class VagConnectSensor(VagConnectEntity, SensorEntity):
             health = self._vehicle.get("battery_health_status")
             if isinstance(health, str) and health:
                 return json_safe_dict({"health_status": health})
+        if self.entity_description.key == "eu_data_act_timer_slots":
+            slots = self._vehicle.get("eu_data_act_timer_slots")
+            if isinstance(slots, list) and slots:
+                return json_safe_dict({"slots": slots})
+        if self.entity_description.key == "eu_data_act_profile_soc":
+            limits = self._vehicle.get("eu_data_act_profile_soc")
+            if isinstance(limits, list) and limits:
+                return json_safe_dict({"profiles": limits})
+        if self.entity_description.key == "eu_data_act_profile_current":
+            modes = self._vehicle.get("eu_data_act_profile_current")
+            if isinstance(modes, list) and modes:
+                return json_safe_dict({"profiles": modes})
+        if self.entity_description.key == "eu_data_act_profiles":
+            profiles = self._vehicle.get("eu_data_act_profiles")
+            if isinstance(profiles, list) and profiles:
+                return json_safe_dict({"profiles": profiles})
         # b1/A6 — raw field discovery: the full {field: value} set as attributes
         # on the one raw_api_fields diagnostic sensor (state stays the count).
         if self.entity_description.key == "raw_api_fields":
             raw = self._vehicle.get("raw_unmapped_fields")
             if isinstance(raw, dict) and raw:
                 return json_safe_dict({"fields": raw})
+        if self.entity_description.key == "eu_data_act_cruising_ranges":
+            ranges = self._vehicle.get("eu_data_act_cruising_ranges")
+            if isinstance(ranges, list) and ranges:
+                return json_safe_dict({"ranges": ranges})
+        if self.entity_description.key == "eu_data_act_plug_details":
+            plugs = self._vehicle.get("eu_data_act_plug_details")
+            if isinstance(plugs, list) and plugs:
+                return json_safe_dict({"plugs": plugs})
+        if self.entity_description.key == "eu_data_act_consumption_values":
+            bands = self._vehicle.get("eu_data_act_consumption_values")
+            if isinstance(bands, list) and bands:
+                cv_attrs: dict[str, Any] = {"values": bands}
+                vtype = self._vehicle.get("eu_data_act_consumption_value_type")
+                if isinstance(vtype, str) and vtype:
+                    cv_attrs["value_type"] = vtype
+                return json_safe_dict(cv_attrs)
         # v4.7.11 (mirrors audi_connect_ha #854) — surface the per-capability
         # breakdown [{id, expires_at, status}, ...] as an attribute on the
         # capabilities_count diagnostic sensor (state stays the int count), so a
@@ -5898,6 +6274,20 @@ class VagConnectSensor(VagConnectEntity, SensorEntity):
         # the {field: value} map lives in extra_state_attributes.
         if self.entity_description.key == "raw_api_fields":
             return len(val) if isinstance(val, dict) and val else None
+        if self.entity_description.key == "eu_data_act_timer_slots":
+            return len(val) if isinstance(val, list) and val else None
+        if self.entity_description.key in (
+            "eu_data_act_profile_soc",
+            "eu_data_act_profile_current",
+            "eu_data_act_profiles",
+        ):
+            return len(val) if isinstance(val, list) and val else None
+        if self.entity_description.key == "eu_data_act_cruising_ranges":
+            return len(val) if isinstance(val, list) and val else None
+        if self.entity_description.key == "eu_data_act_plug_details":
+            return len(val) if isinstance(val, list) and val else None
+        if self.entity_description.key == "eu_data_act_consumption_values":
+            return len(val) if isinstance(val, list) and val else None
         # charging power / rate: the API either omits these when idle (None) OR,
         # on some backends, keeps reporting the last non-zero value for minutes
         # after a charge stops (#1090 — Audi e-tron GT). Force 0 in both cases,
@@ -6035,6 +6425,22 @@ class VagRawApiFieldsSensor(VagConnectSensor):
     """
 
     _unrecorded_attributes = frozenset({"fields"})
+
+
+class VagEquipmentCountSensor(VagConnectSensor):
+    """Equipment count + the full factory list, without that list in the recorder.
+
+    A modern car answers the vw.de ``details`` read with ~148 name/origin pairs
+    (~10.5 KB as JSON on the ID.3 reference car). The list is useful to see on
+    the state, but it is static and does not belong in the recorder: it rides
+    every state write and approaches Home Assistant's per-state attribute cap
+    (``MAX_STATE_ATTRS_BYTES`` = 16 384). Marking only ``equipment`` unrecorded
+    keeps the live attribute intact while the recorder stores the count and the
+    sensor's other attributes; the same full list is already in the on-demand
+    device diagnostics download (``async_get_device_diagnostics``).
+    """
+
+    _unrecorded_attributes = frozenset({"equipment"})
 
 
 class ReporterSensor(VagConnectSensor):

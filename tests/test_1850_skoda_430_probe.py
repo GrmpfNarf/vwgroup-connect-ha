@@ -119,7 +119,9 @@ async def test_exactly_one_probe_after_30_minutes_even_in_parallel(
 @pytest.mark.asyncio
 async def test_failed_probe_430_holds_two_hours_from_the_probe(
     clock: _Clock,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    caplog.set_level("INFO", logger=base.__name__)
     client, calls = await _held_by_430([_resp(430)])
     clock.now += _SKODA_430_PROBE_S + 1
     with pytest.raises(APIError):
@@ -132,6 +134,7 @@ async def test_failed_probe_430_holds_two_hours_from_the_probe(
     with pytest.raises(APIError):
         await _get(client)
     assert calls["i"] == 2
+    assert "hold cleared" not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -160,13 +163,17 @@ async def test_failed_probe_429_with_retry_after_still_holds_two_hours(
 
 
 @pytest.mark.asyncio
-async def test_successful_probe_resumes_polling(clock: _Clock) -> None:
+async def test_successful_probe_resumes_polling(clock: _Clock, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level("INFO", logger=base.__name__)
     client, calls = await _held_by_430([_resp(200), _resp(200)])
     clock.now += _SKODA_430_PROBE_S + 1
     assert await _get(client) == {"ok": True}
     assert client._rate_lockout_remaining() == 0
     assert await _get(client) == {"ok": True}
     assert calls["i"] == 3
+    assert [r.getMessage() for r in caplog.records if "hold cleared" in r.getMessage()] == [
+        f"{client._brand.name} account rate-limit hold cleared after successful probe"
+    ]
 
 
 @pytest.mark.asyncio
@@ -204,7 +211,8 @@ async def test_other_brands_keep_the_flat_hold(clock: _Clock) -> None:
 # --- review round: exactly one request, and a probe that fails for another reason
 
 @pytest.mark.asyncio
-async def test_probe_503_is_one_request_and_arms_a_new_probe(clock: _Clock) -> None:
+async def test_probe_503_is_one_request_and_arms_a_new_probe(clock: _Clock, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level("INFO", logger=base.__name__)
     client, calls = await _held_by_430([_resp(503), _resp(200)])
     clock.now += _SKODA_430_PROBE_S + 1
     with pytest.raises(APIError) as ei:
@@ -214,6 +222,7 @@ async def test_probe_503_is_one_request_and_arms_a_new_probe(clock: _Clock) -> N
     assert client._rate_lockout_remaining() > 0
     assert client._rate_probe_at is not None
     assert abs(client._rate_probe_at - (clock.now + _SKODA_430_PROBE_S)) < 1
+    assert "hold cleared" not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -264,3 +273,38 @@ async def test_rearmed_probe_never_outlives_the_hold(clock: _Clock) -> None:
     clock.now += _SKODA_430_PROBE_S + 1  # hold is over, nothing claims a probe
     assert client._rate_lockout_remaining() == 0
     assert not client._claim_rate_probe()
+
+
+@pytest.mark.asyncio
+async def test_scout_does_not_send_or_spend_its_interval_during_hold(
+    clock: _Clock,
+) -> None:
+    client, calls = await _held_by_430([_resp(200)])
+
+    assert await client.run_v3_probe_pass("TESTVIN") == 0
+    assert calls["i"] == 1
+    assert "TESTVIN" not in client._probe_last_pass_at
+
+    # The existing one-request recovery path is still allowed to lift the hold.
+    clock.now += _SKODA_430_PROBE_S
+    assert await _get(client) == {"ok": True}
+    assert calls["i"] == 2
+    assert client._rate_lockout_remaining() == 0
+
+    assert await client.run_v3_probe_pass("TESTVIN") > 0
+    assert calls["i"] > 2
+
+
+@pytest.mark.asyncio
+async def test_queued_scout_request_rechecks_hold_at_send_time(
+    clock: _Clock,
+) -> None:
+    client, calls = await _held_by_430([_resp(200)])
+    clock.now += _SKODA_430_PROBE_S
+
+    # A queued Scout request must not consume the dedicated recovery request.
+    assert await client._probe_request(_URL) is None
+    assert calls["i"] == 1
+
+    assert await _get(client) == {"ok": True}
+    assert calls["i"] == 2

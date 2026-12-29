@@ -15,23 +15,25 @@ target version.
 
 ### The rolling window — a hard cap of two
 
-**At most two tagged releases in any rolling seven-day window, and pre-releases
-count.** Five betas plus a stable in one week is six, not one.
+**At most two stable releases in any rolling seven-day window. Pre-releases
+(betas) do not count** — maintainer decision, 2026-12-21. A beta reaches only
+the HACS users who opted into pre-releases, so it is not an update prompt for
+everyone; a week of betas plus one stable counts as one stable, not several.
 
 The cap exists for the people on the other end: every tag is an update prompt in
 everyone's Home Assistant, and a project that ships daily trains its users to
 ignore them — which is exactly when a release that genuinely matters gets skipped.
 
-Count it from the live release list rather than from memory, because betas are easy
-to forget:
+Count the stable releases (`isPrerelease: false`) from the live release list
+rather than from memory:
 
 ```bash
 gh release list --limit 30 --json tagName,publishedAt,isPrerelease
 ```
 
-Everything published within the last seven days counts, boundary included: at
-exactly the seven-day mark the old release is still inside, so freedom starts after
-it, not at it.
+Every stable release published within the last seven days counts, boundary
+included: at exactly the seven-day mark the old release is still inside, so
+freedom starts after it, not at it.
 
 **Overriding it is allowed and must be written down.** A release that escapes a
 live outage can be worth the cost — v4.12.0 went out two days early because the
@@ -54,6 +56,15 @@ workflow enforces this.
 ### Added | Changed | Fixed | Removed
 - short description of the change
 ```
+
+Every entry also ends with **"Thanks to @handle."** for the person who
+reported the problem or delivered the data, test or code for it. The release
+body credits people only through such a handle, so an entry without one ships
+with nobody thanked; 146 entries from 5.1.1 to 5.9.0 did, until #2287 added
+them. An entry with nobody to credit (the maintainer found it, or a bot) says
+why in a comment the reader does not see: `<!-- no-credit: reason -->`.
+`tests/test_release_notes_short_and_long.py` fails on an entry that has
+neither.
 
 ### Add the entry with the script, not with a block rewrite
 

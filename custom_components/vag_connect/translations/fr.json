@@ -67,7 +67,8 @@
           "password": "Mot de passe",
           "spin": "S-PIN",
           "country": "Région (Volkswagen US/Canada uniquement)",
-          "scan_interval": "Intervalle de mise à jour"
+          "scan_interval": "Intervalle de mise à jour",
+          "enable_mbb_commands": "Activer les commandes bidirectionnelles durables (MBB) — Volkswagen Car-Net / anciennes Audi"
         }
       },
       "mfa": {
@@ -211,6 +212,17 @@
           "reauth_auth0": "Se connecter via le navigateur (recommandé)",
           "reauth_credentials": "Saisir e-mail + mot de passe (portail EU Data Act uniquement)"
         }
+      },
+      "audi_headless": {
+        "title": "Se connecter avec {brand}",
+        "description": "Saisissez l'adresse e-mail et le mot de passe de votre compte {brand}. La connexion se fait directement — aucune fenêtre de navigateur à ouvrir ni adresse à coller. Si {brand} affiche un captcha ou un écran de sécurité supplémentaire, vous êtes automatiquement redirigé vers la connexion dans le navigateur. Votre mot de passe sert uniquement à cette connexion et n'est pas conservé.",
+        "data": {
+          "username": "Adresse e-mail",
+          "password": "Mot de passe"
+        },
+        "data_description": {
+          "username": "L'adresse e-mail de votre compte {brand}."
+        }
       }
     },
     "error": {
@@ -279,6 +291,7 @@
           "battery_nominal_kwh": "Capacité nominale de la batterie (kWh, pour l'état de santé)",
           "fuel_tank_capacity": "Capacité du réservoir (litres, pour % carburant)",
           "stale_threshold_hours": "Données périmées après (heures)",
+          "confirm_timeout_s": "Délai de confirmation des commandes (secondes)",
           "enable_reverse_geocoding": "Géocodage inverse (adresse de stationnement)",
           "read_only_mode": "Mode lecture seule",
           "companion_wake_sleep": "Companion : réveiller l'écran pour interroger, puis le rendormir",
@@ -302,6 +315,8 @@
           "abrp_api_key": "api_key ABRP (clé développeur)",
           "abrp_user_token": "Jeton ABRP (par véhicule)",
           "keep_raw_datasets": "Conserver les jeux de données EU Data Act bruts (diagnostic)",
+          "cache_render_images": "Enregistrer des copies des images de la voiture pour les cartes du tableau de bord (/local/vehicles)",
+          "show_maintainer_notices": "Afficher les avis du projet",
           "auto_utility_meters": "Créer automatiquement des compteurs mensuels (énergie rechargée, kilométrage)",
           "test_cohort": "Aider à améliorer VW Group Connect (groupe de test volontaire)",
           "vwde_cred_relogin": "Volkswagen.de : se reconnecter avec le mot de passe enregistré quand la session web expire",
@@ -310,10 +325,13 @@
           "skoda_official_api_key": "Clé API officielle Škoda — ajoute l'API officielle du constructeur comme source de données en direct (et bascule)",
           "clear_skoda_official_key": "Effacer la clé API officielle Škoda enregistrée (une nouvelle est créée automatiquement si votre connexion le permet)",
           "skoda_official_mode": "Mode de source de l'API officielle Škoda",
-          "switch_vwde_only": "Passer cette entrée à Volkswagen.de seul (irréversible, lecture seule)"
+          "switch_vwde_only": "Passer cette entrée à Volkswagen.de seul (irréversible, lecture seule)",
+          "spritmonitor_setup": "Configurer le journal de recharge Spritmonitor.de",
+          "companion_pair": "Appairer le téléphone compagnon avec le module complémentaire"
         },
         "data_description": {
           "stale_threshold_hours": "Âge maximal de l'horodatage de saisie du véhicule avant que « Données périmées » et l'état du portail « Périmé » ne s'activent. Par défaut 24 heures, de 1 à 168. Jamais moins de 8 intervalles de mise à jour. La réparation pour données périmées garde son propre seuil minimal de 72 heures : une valeur plus basse ne la déclenche donc pas plus tôt.",
+          "confirm_timeout_s": "Temps d'attente de la confirmation par le véhicule d'une commande de verrouillage, déverrouillage, climatisation ou charge avant qu'elle ne soit signalée comme non confirmée. Par défaut 30 secondes, de 15 à 300. La commande est toujours renvoyée dès que le véhicule la confirme ou la refuse, et n'est jamais réémise. Une valeur plus élevée ne fait que prolonger l'attente pour un véhicule lent à se réveiller.",
           "scan_interval": "Fréquence de mise à jour (minutes). Minimum: 3.",
           "spin": "S-PIN pour le verrouillage des portes.",
           "enable_reverse_geocoding": "Envoie le GPS de stationnement à OpenStreetMap Nominatim pour obtenir rue/ville. Désactivé par défaut (confidentialité).",
@@ -330,10 +348,13 @@
           "abrp_api_key": "Une clé développeur/partenaire que vous enregistrez auprès d'iternio (nous n'en fournissons pas). Identifie l'intégration. Jamais journalisée.",
           "abrp_user_token": "Le jeton « Generic » de l'application ABRP : Paramètres -> votre voiture -> Live Data. Jamais journalisé.",
           "keep_raw_datasets": "Utile uniquement sur le canal du portail EU Data Act. Une fois activé, les derniers fichiers ZIP de données bruts fournis par le portail sont conservés sur le disque (sous .storage, par véhicule et avec une limite de taille) afin qu'une valeur erronée ou manquante puisse être reproduite à partir des octets exacts envoyés par votre voiture. Ces fichiers contiennent votre position GPS, votre VIN et votre télémétrie ; l'option est donc désactivée par défaut – ne l'activez que pour le dépannage.",
+          "cache_render_images": "Désactivé par défaut. Une fois activé, des copies des images de la voiture sont enregistrées dans le dossier www/vehicles de votre Home Assistant, afin que vos propres cartes de tableau de bord puissent les afficher à l'adresse /local/vehicles/. Home Assistant sert ce dossier sans aucune connexion : toute personne pouvant accéder à votre Home Assistant peut donc ouvrir ces fichiers. Les entités image n'ont pas besoin de ces copies et fonctionnent dans les deux cas. Une fois désactivé, rien n'est enregistré et les copies que cette intégration avait enregistrées auparavant sont supprimées. Une modification prend effet après le rechargement de l'intégration ou le redémarrage de Home Assistant.",
+          "show_maintainer_notices": "Affiche les avis du projet dans les réparations, par exemple lorsqu'une mise à jour corrige un problème de connexion. La liste signée est récupérée depuis le dépôt GitHub du projet environ deux fois par jour, après le démarrage de Home Assistant et lorsque vous activez cette option, changez la marque du véhicule d'une entrée ou ajoutez, supprimez, activez ou désactivez une entrée. Aucune donnée de l'intégration n'est envoyée ; GitHub voit votre adresse IP et l'heure. Désactiver cette option sur une seule entrée la désactive pour toutes les entrées.",
           "auto_utility_meters": "Désactivé par défaut. Lorsqu'il est activé, l'intégration crée des assistants utility_meter de Home Assistant qui totalisent votre énergie rechargée et votre kilométrage par mois calendaire, un par véhicule. L'option n'apparaît que lorsqu'un capteur source correspondant existe déjà. Ce sont des assistants permanents : le redésactiver empêche d'en créer de nouveaux mais ne supprime pas ceux déjà créés — retirez-les dans Paramètres → Appareils et services → Assistants.",
           "test_cohort": "Désactivé par défaut. Activez cette option pour autoriser l'intégration à tenter des relevés expérimentaux sur votre voiture — comme la tentative en cours de récupérer la position GPS des Volkswagen de l'UE — et à afficher de temps en temps une notification, que vous pouvez fermer, vous proposant de partager un fichier de diagnostic afin de confirmer une nouvelle fonctionnalité pour votre modèle. 5.2.1+: ni VIN, ni GPS, ni jetons, ni adresse e-mail n'y figurent jamais. C'est ainsi que de nouvelles fonctionnalités sont débloquées pour votre voiture et pour tous ceux qui conduisent le même modèle — et vous pouvez la désactiver à tout moment.",
           "vwde_cred_relogin": "Désactivé par défaut. N'affecte que le canal de lecture Volkswagen.de. Lorsque la reprise silencieuse de la session échoue, l'intégration se reconnecte avec le mot de passe que vous avez déjà enregistré au lieu de vous demander de rajouter le canal. Cela peut amener Volkswagen à envoyer au plus un code par e-mail toutes les 15 minutes ; si un code est requis, il ne peut pas être saisi automatiquement, et il vous sera demandé de rajouter le canal.",
-          "vweu_device_grant": "Volkswagen uniquement, BÊTA. Ajoute le contrôle bidirectionnel (verrouillage/déverrouillage, climatisation, charge) et les lectures CARIAD en direct en vous connectant avec votre Volkswagen ID. Volkswagen n'émet ici qu'un jeton d'une heure ; votre mot de passe est donc stocké pour le renouveler automatiquement — il est envoyé uniquement au serveur de connexion de Volkswagen et n'est jamais écrit dans les journaux ni les diagnostics. Si vous préférez ne pas stocker de mot de passe, utilisez plutôt les canaux en lecture seule. Cocher cette case ouvre l'étape de connexion."
+          "vweu_device_grant": "Volkswagen uniquement, BÊTA. Ajoute le contrôle bidirectionnel (verrouillage/déverrouillage, climatisation, charge) et les lectures CARIAD en direct en vous connectant avec votre Volkswagen ID. Volkswagen n'émet ici qu'un jeton d'une heure ; votre mot de passe est donc stocké pour le renouveler automatiquement — il est envoyé uniquement au serveur de connexion de Volkswagen et n'est jamais écrit dans les journaux ni les diagnostics. Si vous préférez ne pas stocker de mot de passe, utilisez plutôt les canaux en lecture seule. Cocher cette case ouvre l'étape de connexion.",
+          "spritmonitor_setup": "Enregistre chaque session de recharge terminée comme une entrée dans le carnet de votre véhicule sur Spritmonitor.de. Rien n'est envoyé tant que vous n'avez pas choisi un véhicule Spritmonitor pour une voiture aux étapes suivantes."
         }
       },
       "add_vwde": {
@@ -406,6 +427,33 @@
       "switch_vwde_only": {
         "title": "Passer à Volkswagen.de seul",
         "description": "Cette entrée lira désormais uniquement depuis volkswagen.de, avec la connexion volkswagen.de enregistrée. Les autres canaux, comme le portail EU Data Act, sont désactivés. L'entrée passe en lecture seule : les commandes à distance ne sont plus disponibles. Vos véhicules et entités restent les mêmes.\n\nIl n'est pas possible d'annuler ici. Pour revenir en arrière, ajoutez à nouveau le canal du portail ou recréez l'entrée. Ce choix ne peut pas être annulé ici : pour revenir au portail EU Data Act comme canal principal, il faut ajouter l'entrée de nouveau."
+      },
+      "spritmonitor": {
+        "title": "Journal de recharge Spritmonitor.de",
+        "description": "Saisissez un jeton d'API de Spritmonitor.de (Modifier votre mot de passe → Jetons d’accès à l’API → Créer un nouveau jeton). Laissez le champ vide pour arrêter l'envoi pour toutes les voitures.\n\nEnvoyé pour chaque session de recharge terminée : date, kilométrage, énergie en kWh, niveau de charge à la fin, durée de recharge et AC/DC. Ni position ni VIN.",
+        "data": {
+          "spritmonitor_token": "Jeton d'API"
+        }
+      },
+      "spritmonitor_vehicle": {
+        "title": "Journal de recharge Spritmonitor.de : véhicule",
+        "description": "Choisissez une voiture et le véhicule Spritmonitor dans lequel ses recharges sont enregistrées. L'envoi commence à la prochaine recharge ; les recharges antérieures ne sont pas envoyées. Pour une autre voiture, rouvrez cette étape.",
+        "data": {
+          "vehicle": "Voiture",
+          "spritmonitor_send": "Envoyer les recharges de cette voiture",
+          "spritmonitor_vehicle": "Véhicule Spritmonitor"
+        },
+        "data_description": {
+          "spritmonitor_vehicle": "Seuls les véhicules avec un réservoir électrique sont listés. Indiquez la capacité de la batterie du véhicule sur Spritmonitor.de (Modifier véhicule → capacité de la batterie), sinon les recharges sont enregistrées sans niveau de charge."
+        }
+      },
+      "companion_pair": {
+        "title": "Appairer le téléphone compagnon",
+        "description": "Saisissez le code d'appairage à six chiffres affiché sur l'écran de débogage sans fil du téléphone. Si le module complémentaire voit plus d'un téléphone, indiquez aussi l'adresse d'appairage affichée sous la forme IP:port. Après l'envoi, suivez la progression sur le capteur d'état du module complémentaire. Le code est utilisé une seule fois et n'est jamais stocké.",
+        "data": {
+          "pairing_code": "Code d'appairage (six chiffres)",
+          "pairing_address": "Adresse d'appairage (IP:port, facultatif)"
+        }
       }
     },
     "error": {
@@ -430,7 +478,14 @@
       "portal_interaction_required": "Le portail EU Data Act nécessite une action ponctuelle dans votre navigateur ou l'application de la marque (par ex. accepter les conditions, confirmer le consentement, terminer l'intégration / la sélection de région) avant que l'accès sans interface ne fonctionne. Ce n'est PAS un problème de mot de passe — ouvrez le portail une fois dans un navigateur, complétez l'invite, puis réessayez.",
       "too_many_requests": "Compte suspendu temporairement. Attendez 15 minutes.",
       "two_factor_required": "Double authentification requise. Connectez-vous manuellement dans l'application.",
-      "upstream_unavailable": "Backend VW temporairement indisponible. C'est un problème côté serveur chez VW, PAS un problème d'identifiants. Veuillez patienter 5 à 15 minutes puis réessayer. NE reconfigurez PAS l'intégration."
+      "upstream_unavailable": "Backend VW temporairement indisponible. C'est un problème côté serveur chez VW, PAS un problème d'identifiants. Veuillez patienter 5 à 15 minutes puis réessayer. NE reconfigurez PAS l'intégration.",
+      "spritmonitor_token_refused": "Spritmonitor.de n'a pas accepté ce jeton d'API.",
+      "spritmonitor_app_refused": "Spritmonitor.de a refusé cette version de VW Group Connect. Veuillez mettre à jour l'intégration.",
+      "spritmonitor_no_tank": "Votre compte Spritmonitor.de n'a aucun véhicule avec un réservoir électrique. Ajoutez d'abord le véhicule, avec le carburant Électricité.",
+      "spritmonitor_unreachable": "Impossible de joindre Spritmonitor.de. Veuillez réessayer.",
+      "companion_pair_code_invalid": "Le code d'appairage doit comporter exactement six chiffres.",
+      "companion_pair_address_invalid": "L'adresse d'appairage doit être une adresse IPv4 avec port, par exemple 192.168.1.9:37215.",
+      "companion_pair_failed": "L'appairage a échoué. Vérifiez que l'écran d'appairage du téléphone est ouvert avec un nouveau code, qu'aucun téléphone n'est déjà connecté et que le module complémentaire ADB Bridge est à jour. Le capteur d'état du module complémentaire en dit plus."
     },
     "abort": {
       "not_volkswagen": "Ce canal est disponible uniquement pour Volkswagen.",
@@ -699,6 +754,18 @@
       },
       "next_charging_time": {
         "name": "Prochaine Charge"
+      },
+      "eu_data_act_profile_current": {
+        "name": "Modes de courant des profils de recharge (EU Data Act)"
+      },
+      "eu_data_act_profiles": {
+        "name": "Détails des profils de recharge (EU Data Act)"
+      },
+      "eu_data_act_timer_slots": {
+        "name": "Minuteries et plages de recharge signalées (EU Data Act)"
+      },
+      "eu_data_act_profile_soc": {
+        "name": "Profils de recharge signalés (EU Data Act)"
       },
       "charging_profiles_count": {
         "name": "Nombre de Profils"
@@ -1206,6 +1273,15 @@
       "charge_time_display": {
         "name": "Détails du temps de charge"
       },
+      "eu_data_act_cruising_ranges": {
+        "name": "Autonomies moteur déclarées (EU Data Act)"
+      },
+      "eu_data_act_plug_details": {
+        "name": "Détails des prises de recharge signalés (EU Data Act)"
+      },
+      "eu_data_act_consumption_values": {
+        "name": "Valeurs de consommation signalées (EU Data Act)"
+      },
       "charging_plug1_flap_lock_state": {
         "name": "Verrou trappe de charge 1"
       },
@@ -1499,6 +1575,45 @@
       },
       "cyclic_trip_distance_km": {
         "name": "Distance depuis le plein"
+      },
+      "cyclic_trip_avg_speed_kmh": {
+        "name": "Vitesse moyenne depuis le plein"
+      },
+      "cyclic_trip_duration_min": {
+        "name": "Durée depuis le plein"
+      },
+      "cyclic_trip_start_mileage_km": {
+        "name": "Compteur au moment du plein"
+      },
+      "cyclic_trip_avg_fuel_consumption_l_100km": {
+        "name": "Conso. carburant moyenne depuis le plein"
+      },
+      "cyclic_trip_avg_electric_consumption_kwh_100km": {
+        "name": "Conso. électrique moyenne depuis le plein"
+      },
+      "cyclic_trip_avg_aux_consumption_kwh_100km": {
+        "name": "Consommation auxiliaire moyenne depuis le plein"
+      },
+      "cyclic_trip_avg_gas_consumption_kg_100km": {
+        "name": "Consommation de gaz moyenne depuis le plein"
+      },
+      "cyclic_trip_avg_recuperation_kwh_100km": {
+        "name": "Récupération moyenne depuis le plein"
+      },
+      "cyclic_trip_range_gain_km": {
+        "name": "Autonomie gagnée depuis le plein"
+      },
+      "cyclic_trip_zero_emission_km": {
+        "name": "Distance zéro émission depuis le plein"
+      },
+      "terminal_state": {
+        "name": "État des bornes"
+      },
+      "terminal_15_state": {
+        "name": "Borne 15 (contact)"
+      },
+      "terminal_s_state": {
+        "name": "Borne S (accessoires)"
       },
       "climatisation_duration_raw": {
         "name": "Durée de climatisation (brute)"
@@ -1895,6 +2010,19 @@
       },
       "outside_temp_sensor_status": {
         "name": "État capteur de température extérieure"
+      },
+      "companion_addon_status": {
+        "name": "État du module complémentaire ADB Bridge",
+        "state": {
+          "connected": "Téléphone connecté",
+          "pairing": "Appairage",
+          "needs_address": "Adresse d'appairage requise",
+          "pairing_failed": "Échec de l'appairage",
+          "starting": "Démarrage",
+          "adb_error": "Erreur ADB",
+          "waiting_for_phone": "En attente d'un téléphone",
+          "unreachable": "Module complémentaire injoignable"
+        }
       }
     },
     "binary_sensor": {
@@ -2341,6 +2469,18 @@
       "climatisation_switch": {
         "name": "Climatisation"
       },
+      "climate_seat_fl": {
+        "name": "Siège avant gauche"
+      },
+      "climate_seat_fr": {
+        "name": "Siège avant droit"
+      },
+      "climate_seat_rl": {
+        "name": "Siège arrière gauche"
+      },
+      "climate_seat_rr": {
+        "name": "Siège arrière droit"
+      },
       "charging_switch": {
         "name": "Charge"
       },
@@ -2641,7 +2781,7 @@
     },
     "terms_and_conditions": {
       "title": "Accepter les conditions — {brand}",
-      "description": "Nouvelles conditions d'utilisation pour {brand} ({username}).\n\n1. Ouvrez l'application\n2. Acceptez les conditions\n3. Redémarrez Home Assistant"
+      "description": "Des conditions sont à accepter pour {brand} ({username}). L’application et le portail de données demandent chacun votre accord.\n\n1. Ouvrez l’application {brand}, connectez-vous et acceptez les conditions qui s’affichent.\n2. Ouvrez le portail de données dans un navigateur, connectez-vous avec le même compte et acceptez aussi les conditions sur le portail. Il peut encore demander votre accord même si l’application n’affiche plus rien.\n3. Rechargez l’intégration."
     },
     "marketing_consent": {
       "title": "Consentement requis — {brand}",
@@ -2767,7 +2907,11 @@
     },
     "stale_data": {
       "title": "{car} : les données du véhicule n'ont pas été actualisées depuis {age} h",
-      "description": "Les dernières données transmises par votre voiture datent d'environ **{age} heures**, alors que l'intégration continue pourtant d'interroger le véhicule avec succès. Deux causes sont possibles : soit la voiture est tout simplement garée et en veille (c'est normal — rien à faire), soit la source dont elle est lue ne fournit plus de relevés récents.\n\nLes valeurs affichées sont les dernières connues, pas les valeurs actuelles.\n\n**Si cette voiture est lue via le portail EU Data Act** (son capteur de source de données l'indique), un flux expiré en est la cause habituelle : ouvrez `eu-data-act.vwgroup-datahub.com` et vérifiez que la demande continue de 15 minutes pour *cette* voiture existe toujours. N'en créez une que si elle a disparu — une demande qui fonctionne doit être laissée telle quelle.\n\n**Si elle est lue via un canal de marque**, il n'y a rien à rajouter : c'est la voiture qui n'a rien transmis depuis.\n\nCet avertissement disparaît automatiquement dès qu'un relevé plus récent arrive."
+      "description": "Les dernières données transmises par votre voiture datent d'environ **{age} heures**, alors que l'intégration continue pourtant d'interroger le véhicule avec succès. Cet âge correspond à la date de relevé de `{field}` (source : {source}). Deux causes sont possibles : soit la voiture est tout simplement garée et en veille (c'est normal — rien à faire), soit la source dont elle est lue ne fournit plus de relevés récents.\n\nLes valeurs affichées sont les dernières connues, pas les valeurs actuelles.\n\n**Si cette voiture est lue via le portail EU Data Act** (son capteur de source de données l'indique), un flux expiré en est la cause habituelle : ouvrez `eu-data-act.vwgroup-datahub.com` et vérifiez que la demande continue de 15 minutes pour *cette* voiture existe toujours. N'en créez une que si elle a disparu — une demande qui fonctionne doit être laissée telle quelle.\n\n**Si elle est lue via un canal de marque**, il n'y a rien à rajouter : c'est la voiture qui n'a rien transmis depuis.\n\nCet avertissement disparaît automatiquement dès qu'un relevé plus récent arrive."
+    },
+    "stale_data_signin": {
+      "title": "{car} : les données du véhicule n'ont pas été actualisées depuis {age} h",
+      "description": "Les dernières données transmises par votre véhicule datent d'environ **{age} heures**, alors que l'intégration continue d'interroger le service sans erreur. Cet âge correspond à la date de relevé de `{field}` (source : {source}).\n\nLa dernière connexion de l'intégration à votre compte s'est faite par une connexion de secours, car la connexion principale a échoué (statut HTTP : {status}). Les valeurs affichées sont les dernières connues, pas des valeurs en direct.\n\nUn véhicule garé ne transmet lui non plus rien de nouveau, ce qui est normal. Ce que vous pouvez essayer : recharger l'entrée de l'intégration et vérifier dans l'application de la marque si des conditions d'utilisation ou des consentements attendent votre validation. Si la connexion continue d'échouer, ouvrez un ticket (issue) en joignant un journal de débogage.\n\nCet avertissement disparaît automatiquement dès qu'une donnée plus récente arrive."
     },
     "historical_timeout": {
       "title": "{vin} : l'export historique ponctuel n'a pas abouti",
@@ -2810,6 +2954,10 @@
           "entry_gone": "Cette entrée d'intégration n'existe plus."
         }
       }
+    },
+    "maintainer_notice": {
+      "title": "{title}",
+      "description": "{description}"
     }
   },
   "services": {

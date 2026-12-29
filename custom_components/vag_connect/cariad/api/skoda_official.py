@@ -25,6 +25,7 @@ spin)`` signature without a new arg, the VIN(s) ride the ``email`` slot
 """
 from __future__ import annotations
 
+import logging
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -35,9 +36,49 @@ from .._util import drop_charge_sentinel, safe_int
 from ..exceptions import APIError, AuthenticationError
 from ..models import VehicleData
 
+_LOGGER = logging.getLogger(__name__)
+
 _BASE = "https://public.api.connect.skoda-auto.cz/api/v1"
 _TIMEOUT = ClientTimeout(total=30)
 _USER_AGENT = "vwgroup-connect-ha (Home Assistant)"
+
+# Only the documented per-vehicle refusals are isolated from the shared
+# backoff. A generic 403 can also represent a gateway-wide failure.
+_READ_REFUSALS = {
+    "https://public.api.connect.skoda-auto.cz/problems/api-key-not-authorized":
+        "403 key not authorized",
+    "https://public.api.connect.skoda-auto.cz/problems/operation-not-authorized":
+        "403 vehicle access not authorized",
+}
+
+
+class SkodaOfficialVehicleRefused(AuthenticationError):
+    """A documented public-API access refusal for this vehicle."""
+
+    status = 403
+
+
+# #2284 — documented 401 ``problem+json`` ``type``s for a rejected key, so the
+# opaque "key rejected (401)" becomes a reason the user can act on. The slug is a
+# Škoda-defined constant (never the key or VIN), so it is safe for diagnostics.
+_KEY_REJECTIONS = {
+    "https://public.api.connect.skoda-auto.cz/problems/api-key-expired":
+        "key expired — create a new one in the MyŠkoda app",
+    "https://public.api.connect.skoda-auto.cz/problems/api-key-not-authorized":
+        "key not authorized for this vehicle",
+}
+
+
+class SkodaOfficialKeyRejected(AuthenticationError):
+    """A 401 on a read: the X-API-Key was rejected. ``label`` is a PII-free
+    reason (never the key or VIN) for diagnostics; still an ``AuthenticationError``
+    so setup and the failover caller keep treating it as an auth failure."""
+
+    status = 401
+
+    def __init__(self, label: str) -> None:
+        super().__init__(f"Škoda official API: {label}")
+        self.label = label
 
 
 def _to_bool_open(value: Any) -> bool | None:
@@ -113,6 +154,12 @@ class SkodaOfficialClient:
         self._blocked_until_by_key: dict[str, float] = {}
         self._remaining_by_key: dict[str, int] = {}
         self._reset_by_key: dict[str, int] = {}
+        # #2284 — the key's ``X-API-Key-Expires-At`` as the server last reported it
+        # (raw string, never parsed into a hard decision here). With the mysmob
+        # key-listing (``validUntil``) gone, this response header is the only
+        # expiry signal left for a manual key. last-seen + per key for diagnostics.
+        self.key_expires_at: str | None = None
+        self._expires_at_by_key: dict[str, str] = {}
 
     def _key_for(self, vin: str) -> str:
         """The X-API-Key to use for one VIN: its own minted key, else the single
@@ -157,6 +204,11 @@ class SkodaOfficialClient:
             reset_by_key[key] = int(rst)
         if ra is not None and str(ra).isdigit():
             self.retry_after_s = int(ra)
+        # #2284 — capture the key's expiry if the server sent it (any status).
+        exp = resp.headers.get("X-API-Key-Expires-At")
+        if exp:
+            self.key_expires_at = str(exp)
+            self._expires_at_by_key[key] = str(exp)
         # Self-block when the server says we're out of budget. Prefer the explicit
         # Retry-After (429/503); else block for the reset window once remaining==0.
         wait = 0
@@ -206,6 +258,11 @@ class SkodaOfficialClient:
         or None while it has reported nothing for that key (#2165)."""
         return self._remaining_by_key.get(self._key_for(vin))
 
+    def key_expires_at_for(self, vin: str) -> str | None:
+        """The ``X-API-Key-Expires-At`` the server last reported for this VIN's
+        key (raw string), or None while it has reported none (#2284)."""
+        return self._expires_at_by_key.get(self._key_for(vin))
+
     async def _request(
         self, method: str, path: str, json_body: Any = None, api_key: str | None = None,
     ) -> tuple[int, Any]:
@@ -238,12 +295,26 @@ class SkodaOfficialClient:
     async def get_status(self, vin: str) -> VehicleData:
         status, body = await self._get(f"vehicles/{vin}", api_key=self._key_for(vin))
         if status == 401:
-            raise AuthenticationError(
-                "Škoda official API: key rejected (401) — expired or wrong vehicle"
-            )
+            # #2284 — say WHY: the documented problem type, and the key's expiry
+            # when the server has reported one. Both are PII-free (slug + timestamp).
+            label = "key rejected (401) — expired or wrong vehicle"
+            ptype = body.get("type") if isinstance(body, dict) else None
+            if isinstance(ptype, str) and ptype in _KEY_REJECTIONS:
+                label = _KEY_REJECTIONS[ptype]
+            exp = self.key_expires_at_for(vin)
+            if exp and "expired" in label:
+                label = f"{label} (expires-at {exp})"
+            raise SkodaOfficialKeyRejected(label)
+        if status == 403 and isinstance(body, dict):
+            problem_type = body.get("type")
+            if isinstance(problem_type, str) and problem_type in _READ_REFUSALS:
+                raise SkodaOfficialVehicleRefused(_READ_REFUSALS[problem_type])
         if status != 200 or not isinstance(body, dict):
             raise APIError(status, f"{_BASE}/vehicles/{vin}", str(body)[:200])
-        return self._parse_vehicle(vin, body.get("vehicle") or body)
+        vehicle = body.get("vehicle")
+        if not isinstance(vehicle, dict) or not vehicle:
+            return VehicleData(vin=vin, no_data=True)
+        return self._parse_vehicle(vin, vehicle)
 
     # -- parse ----------------------------------------------------------------
 
@@ -504,6 +575,41 @@ class SkodaOfficialClient:
         _vent_dur = vent.get("durationInSeconds")
         if isinstance(_vent_dur, (int, float)) and not isinstance(_vent_dur, bool):
             d.active_ventilation_remaining_time_min = int(_vent_dur // 60)
+        # #2387 — the activeVentilation block drops out once the cycle ends, so
+        # active_ventilation_state fell back to None and both the status sensor and
+        # the switch read "unknown" instead of a definite off (reported on a MyŠkoda
+        # Octavia). The always-present airConditioning.state still reports the airing
+        # phase — VENTILATION while active, OFF/COMPLETED once done, per the spec enum
+        # above — so derive from it when the dedicated block is silent. A genuinely
+        # UNKNOWN or absent AC state is left as None on purpose: the report asks to
+        # keep the unknown-vs-confirmed-off distinction rather than fake an off. The
+        # remaining-time countdown is NOT inferred here: it is surfaced only when the
+        # backend sends durationInSeconds, whose presence on this channel is unconfirmed.
+        if d.active_ventilation_state is None:
+            _ac_state = ac.get("state")
+            if isinstance(_ac_state, str) and _ac_state.strip():
+                _acs_u = _ac_state.strip().upper()
+                if _acs_u == "VENTILATION":
+                    d.active_ventilation_state = "ventilation"
+                elif _acs_u in (
+                    "OFF", "COMPLETED", "COOLING", "HEATING", "HEATING_AUXILIARY",
+                ):
+                    d.active_ventilation_state = "off"
+            # #2387 — when both the dedicated block and the AC-state fallback
+            # leave the state None, the car sent neither a usable activeVentilation
+            # block nor one of the mapped airing phases at this update (e.g. an
+            # absent or off-grid airConditioning.state). A reporter capturing the
+            # cycle could not see WHICH, because the raw AC state is not surfaced
+            # on this channel. Log it so a debug capture shows whether the backend
+            # sends OFF, COMPLETED, an unmapped value, or nothing at the moment the
+            # entity goes unknown. Diagnostic only — no state is changed.
+            if d.active_ventilation_state is None:
+                _LOGGER.debug(
+                    "#2387 active_ventilation_state left None on %s — raw "
+                    "airConditioning.state=%r, activeVentilation.state=%r "
+                    "(neither mapped to an airing phase)",
+                    vin, ac.get("state"), _vent_state,
+                )
 
         # -- parking position (the GPS the EU-DA channel can't get) ----------
         pos = v.get("parkingPosition") or {}

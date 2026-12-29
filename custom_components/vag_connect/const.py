@@ -188,6 +188,19 @@ CONF_FUEL_TANK_CAPACITY       = "fuel_tank_capacity"
 # reproduced from the exact bytes the car sent. Snapshot restore-on-restart is
 # already handled by the vehicle cache; this is purely a troubleshooting trail.
 CONF_KEEP_RAW_DATASETS        = "keep_raw_datasets"
+# #2293 - opt-in local copies of the manufacturer render pictures under
+# ``/config/www/vehicles``. Default OFF: Home Assistant serves ``www/`` at
+# ``/local/`` WITHOUT authentication, so anyone who can reach the instance can
+# fetch the files. The image entities never read them (they serve the remote URL
+# through HA's authenticated image proxy); the copies only feed the
+# ``local_path`` attribute for hand-written dashboard cards. When off, nothing is
+# written and this entry's own earlier copies are removed at setup.
+CONF_CACHE_RENDER_IMAGES      = "cache_render_images"
+# #2303 - signed notices from the project as Repairs cards (notices.py). Default
+# ON. Read with options winning over data, and switched off for ALL entries as
+# soon as one entry has it off: there is one feed per Home Assistant, not one
+# per entry, so a single "no" has to be enough.
+CONF_SHOW_MAINTAINER_NOTICES  = "show_maintainer_notices"
 # v1.12.0 (#63) — Read-only mode. When True, the integration creates
 # only status sensors + binary sensors (read-only), no switches/buttons/
 # locks/numbers/climate that would send commands. Useful for users who
@@ -494,6 +507,18 @@ CONF_ABRP_ENABLE              = "abrp_enable"
 CONF_ABRP_API_KEY            = "abrp_api_key"
 CONF_ABRP_USER_TOKEN         = "abrp_user_token"
 
+# Spritmonitor.de charging log — OPTIONAL, default off. Stored in entry.data as
+# {"token": <the user's Spritmonitor API token>, "cars": {vin: target}}, where
+# a target names the Spritmonitor vehicle + electricity tank and the moment
+# sending was switched on for that car (no backfill). A car without a target
+# sends nothing; with no token nothing is sent at all. Set in the options
+# ("Spritmonitor.de charging log"), never logged. See spritmonitor.py.
+CONF_SPRITMONITOR             = "spritmonitor"
+# The brands whose backend reports finished charging sessions with their
+# energy (recent_charging_sessions). Volkswagen EU and Audi only report live
+# values, so they stay out until a session record is confirmed for them.
+SPRITMONITOR_BRANDS: tuple[str, ...] = ("skoda", "seat", "cupra", "porsche")
+
 # Supported brands — must match CariadClientFactory.create() keys
 BRANDS = {
     "audi":           "Audi (myAudi)",
@@ -564,6 +589,16 @@ CONF_STALE_THRESHOLD_HOURS    = "stale_threshold_hours"
 DEFAULT_STALE_THRESHOLD_HOURS = 24
 MIN_STALE_THRESHOLD_HOURS     = 1
 MAX_STALE_THRESHOLD_HOURS     = 168
+# #2756 (@TheCableGuy99) — how long to poll a just-accepted command for a
+# terminal status before reporting it unconfirmed. Default 30 s keeps the old
+# fixed window (the BFF confirm loop is 10 polls x 3 s); a car that wakes slowly
+# (a 2025 Audi S6 took 70-80 s) can be given more. The coordinator converts these
+# seconds to poll attempts, so DEFAULT must stay == the vw_eu confirm-loop default
+# (10 x 3 s). A command still returns the instant it confirms or is rejected.
+CONF_CONFIRM_TIMEOUT_S        = "confirm_timeout_s"
+DEFAULT_CONFIRM_TIMEOUT_S     = 30
+MIN_CONFIRM_TIMEOUT_S         = 15
+MAX_CONFIRM_TIMEOUT_S         = 300
 MAX_SCAN_INTERVAL     = 60   # minutes — the config-flow selectable ceiling (#1115)
 
 # #1078 — some brands hand out short-lived access tokens, so at the default

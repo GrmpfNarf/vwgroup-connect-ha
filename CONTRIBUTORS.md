@@ -19,6 +19,7 @@ Everyone below has reported an issue or a Vehicle Data Scout finding, requested 
 - @abb0r
 - @acidkewpie
 - @Acurasonic
+- @adaenzer
 - @AdamNieweglowski
 - @Adcad1970
 - @adri015790
@@ -244,7 +245,6 @@ Everyone below has reported an issue or a Vehicle Data Scout finding, requested 
 - @emanuelsilvapt
 - @emw1956
 - @enzkii901
-- @EosReborn
 - @ericaborella24-spec
 - @erikbosman1965
 - @erikbp
@@ -433,6 +433,7 @@ Everyone below has reported an issue or a Vehicle Data Scout finding, requested 
 - @jorisvanpuyenbroeck
 - @JosefAuer84
 - @josie127-neu
+- @jpeterhansel
 - @jpframos
 - @Jradon001
 - @jsc-online
@@ -477,6 +478,7 @@ Everyone below has reported an issue or a Vehicle Data Scout finding, requested 
 - @knalp
 - @KnappeP
 - @kocher
+- @kochnorbii
 - @Koenie92
 - @koethino
 - @Kolbi
@@ -773,6 +775,7 @@ Everyone below has reported an issue or a Vehicle Data Scout finding, requested 
 - @Rizencip
 - @rkozlik
 - @rmalbrecht
+- @roadrunner875-hub
 - @Roald1H
 - @Robbidoo
 - @RobBuijs

@@ -43,7 +43,7 @@ import zipfile
 from collections.abc import Callable
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import parse_qs, urljoin, urlparse
+from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 
 from aiohttp import ClientConnectionError, ClientSession, ClientTimeout
 
@@ -74,8 +74,28 @@ _PORTAL_BASE = "https://eu-data-act.vwgroup-datahub.com"
 # 2026-11-16; kept only as an exact allowlist entry (see ``_LOGIN_HOSTS``).
 _LEGACY_PORTAL_HOST = "eu-data-act.drivesomethinggreater.com"
 _IDENTITY_BASE = "https://identity.vwgroup.io"
+# #465 — the migrated brands' identity provider since the 2026-12 portal
+# "IDK 2.0" migration (Audi/Škoda/Bentley moved here; the rest stay on
+# _IDENTITY_BASE). The portal's brand-login servlet routes each brand to the
+# right one, and a migrated brand's authorize + sign-in + OAuth-resume hops all
+# run here — so this host MUST be a login host (see ``_LOGIN_HOSTS``) or the
+# redirect-follow would refuse the whole migrated chain.
+_IDENTITY_NEW_BASE = "https://group.identity.vwgroup.io"
 _AUTHORIZE_URL = f"{_IDENTITY_BASE}/oidc/v1/authorize"
 _PORTAL_REDIRECT_URI = f"{_PORTAL_BASE}/login"
+# The portal's brand-login servlet. With ``brand=<ENUM>&method=login`` it 302s
+# to the per-brand authorize URL (the portal picks old vs migrated IdP) AND sets
+# the ``login_nonce`` cookie the migrated callback later checks (#465). This is
+# the login entry point since the migration; the self-built _AUTHORIZE_URL above
+# is the fallback for when the servlet does not answer.
+_AUTH_START_PATH = "/services/redirect/authentication"
+# The two identity-provider hosts, old and migrated. Used to validate the
+# servlet's authorize URL, to allow the credential POST (IdP only), and (below)
+# as login-redirect hosts.
+_IDENTITY_HOSTS: frozenset[str] = frozenset({
+    (urlparse(_IDENTITY_BASE).netloc or "").lower(),
+    (urlparse(_IDENTITY_NEW_BASE).netloc or "").lower(),
+})
 
 # v2.12.0 — per-brand EU Data Act portal OAuth config. The portal serves
 # the whole VW Group, but the OAuth client + the brand suffix in the
@@ -140,6 +160,15 @@ _EUDA_BRANDS: dict[str, dict[str, str]] = {
     "audi": {**_EUDA_VW, "client_id": _EUDA_AUDI_CLIENT_ID, "state_brand": "AUDI"},
     "bentley": {**_EUDA_VW, "client_id": _EUDA_BENTLEY_CLIENT_ID, "state_brand": "BENTLEY"},
 }
+
+# #465 — brands the portal migrated to group.identity.vwgroup.io. Their login
+# MUST start at the servlet (it sets the ``login_nonce`` the migrated callback
+# checks); the self-built fallback cannot complete for them. So a TRANSIENT
+# servlet failure for these must surface as transient (retried) rather than be
+# swallowed into a doomed login that raises a permanent-looking error (#465
+# crosscheck). Keyed on the brand label (``brand.lower()``); a brand NOT listed
+# keeps the working self-built fallback, so a future migration degrades safely.
+_MIGRATED_BRANDS: frozenset[str] = frozenset({"audi", "skoda", "bentley"})
 
 _VEHICLES_PATH = "/proxy_api/consent/me/vehicles"
 _RELATION_PATH = "/proxy_api/vum/v2/users/me/relations/{vin}"
@@ -232,14 +261,16 @@ _MAX_LOGIN_REDIRECTS = 10
 # case-folded, which is what Go's ``strings.EqualFold(u.Host, …)`` does: a URL
 # carrying an explicit ``:443`` is a different Host there too, and matching the
 # reference matters more than being clever about it.
-_LOGIN_HOSTS: frozenset[str] = frozenset({
-    (urlparse(_IDENTITY_BASE).netloc or "").lower(),
+_LOGIN_HOSTS: frozenset[str] = _IDENTITY_HOSTS | frozenset({
     (urlparse(_PORTAL_BASE).netloc or "").lower(),
     # The old portal host 301s to the new one since 2026-11-16. Kept as an
     # exact entry (no wildcard, no suffix match) for the transition: a hop to
     # it receives nothing it did not receive before.
     _LEGACY_PORTAL_HOST,
 })
+# _IDENTITY_HOSTS covers BOTH identity.vwgroup.io and the migrated
+# group.identity.vwgroup.io (#465): a migrated brand's chain hops through the
+# new host, and without it here the follow below would refuse the login.
 
 # The portal's authenticated landing page. The reference pins this shape in a
 # table (``TestIsUserPage``) and the lookalikes it rejects are the point:
@@ -266,6 +297,61 @@ def _is_login_host(netloc: str) -> bool:
     contacted — see the note above ``_LOGIN_HOSTS``.
     """
     return (netloc or "").lower() in _LOGIN_HOSTS
+
+
+def _authorize_url_from_redirect(location: str) -> str | None:
+    """Return the per-brand authorize URL from the portal login servlet's 302.
+
+    The servlet either 302s straight to the identity provider's authorize URL,
+    or to its own ``…redirect.html?redirect=<authorize URL>`` forwarder. Either
+    way the real target must be https, carry no userinfo and sit on one of the
+    two identity-provider hosts — the Location is portal-controlled and we then
+    GET it with the login headers, so an off-host or non-TLS target is refused
+    (None), and the caller falls back to the self-built URL. (#465)
+    """
+    if not location:
+        return None
+    try:
+        absolute = urljoin(_PORTAL_BASE, location)
+        parsed = urlparse(absolute)
+        target = absolute
+        if (parsed.netloc or "").lower() == (urlparse(_PORTAL_BASE).netloc or "").lower():
+            target = (parse_qs(parsed.query).get("redirect") or [""])[0]
+        if not target:
+            return None
+        t = urlparse(target)
+        scheme = t.scheme
+        netloc = (t.netloc or "").lower()
+        has_userinfo = bool(t.username or t.password)
+    except ValueError:
+        # #465 crosscheck — a malformed, portal-controlled Location (e.g. an
+        # invalid IPv6 host) makes urljoin/urlparse raise ``ValueError``. That
+        # must degrade to the documented None so the caller falls back to the
+        # self-built URL, never escape the login as an unexpected crash.
+        return None
+    if scheme != "https" or has_userinfo:
+        return None
+    if netloc not in _IDENTITY_HOSTS:
+        return None
+    return target
+
+
+def _require_idp_post_host(action_url: str) -> None:
+    """Refuse to POST credentials anywhere but the identity provider (#465).
+
+    The password is only ever posted to the IdP sign-in endpoint; the portal
+    never receives it (its callback is a GET with the code in the URL — grounded
+    in the live redirect trace). This is least-privilege for the one request
+    that carries the password, and the defence the per-hop ``_is_login_host``
+    guard in ``_follow_login_redirects`` does not give the FIRST request. Uses
+    ``AuthenticationError`` to match that guard's refused-host behaviour.
+    """
+    parsed = urlparse(action_url)
+    if parsed.scheme != "https" or (parsed.netloc or "").lower() not in _IDENTITY_HOSTS:
+        raise AuthenticationError(
+            "EU Data Act portal: refusing to send credentials to a non-identity "
+            f"host ({(parsed.netloc or '?').lower()})"
+        )
 
 
 def _is_user_page(url: str) -> bool:
@@ -628,6 +714,89 @@ def _consent_form_fields(html: str) -> tuple[list[tuple[str, str]], str | None]:
     parser = _P()
     parser.feed(html)
     return parser.pairs, parser.action
+
+
+def _terms_fields_from_model(
+    html: str,
+) -> tuple[list[tuple[str, str]], str | None]:
+    """Rebuild the terms-and-conditions POST body for the CLIENT-RENDERED variant.
+
+    #2399 — on some portal clients the T&C page is rendered by the page's own
+    script (``useClientRendering: true``) with no ``<form>``/``<input>`` in the
+    HTML, so ``_consent_form_fields`` finds nothing and the accept can never
+    proceed. The fields the page's script submits come from the ``templateModel``
+    and the page ``csrf_token`` instead. This mirrors that body exactly: for each
+    legal document (skipping ``importerTermsOfUse``) the seven ordered
+    ``legalDocuments[i].*`` fields — with the three booleans sent as ``"yes"`` /
+    ``"no"`` STRINGS, not ``true``/``false`` — then ``_csrf`` / ``relayState`` /
+    ``hmac``. The form action is ``/signin-service/v1/<clientId>/terms-and-conditions``
+    taken from ``clientLegalEntityModel.clientId``.
+
+    Returns ``([], None)`` when the model carries no legal documents, so the
+    caller still fails loudly (and leaves it to the typed Repair) rather than
+    POSTing an empty body on a page we could not read.
+    """
+    model = _extract_template_model(html)
+    # The templateModel is untrusted page content: a wrong-typed ``legalDocuments``
+    # (not a list) or ``clientLegalEntityModel`` (not a dict) must not crash the
+    # login — guard the types rather than assume them.
+    raw_docs = model.get("legalDocuments")
+    docs = (
+        [
+            d
+            for d in raw_docs
+            if isinstance(d, dict) and d.get("name") != "importerTermsOfUse"
+        ]
+        if isinstance(raw_docs, list)
+        else []
+    )
+    if not docs:
+        return [], None
+
+    def _yn(value: Any) -> str:
+        # The flags arrive as JSON true/false; a firmware that ships them as
+        # strings must not read "false"/"no" as consent (plain truthiness would).
+        if isinstance(value, str):
+            return "yes" if value.strip().lower() in ("true", "yes", "1", "on") else "no"
+        return "yes" if value else "no"
+
+    def _s(value: Any) -> str:
+        # A JSON null on a present key serialises as an empty field, not "None".
+        return "" if value is None else str(value)
+
+    pairs: list[tuple[str, str]] = []
+    for i, doc in enumerate(docs):
+        pairs += [
+            (f"legalDocuments[{i}].name", _s(doc.get("name"))),
+            (f"legalDocuments[{i}].language", _s(doc.get("language"))),
+            (f"legalDocuments[{i}].version", _s(doc.get("version"))),
+            (f"legalDocuments[{i}].updated", _yn(doc.get("updated"))),
+            (f"legalDocuments[{i}].countryCode", _s(doc.get("countryCode"))),
+            (f"legalDocuments[{i}].skippable", _yn(doc.get("skippable"))),
+            (f"legalDocuments[{i}].declinable", _yn(doc.get("declinable"))),
+        ]
+    csrf = _extract_csrf(html)
+    if csrf:
+        pairs.append(("_csrf", csrf))
+    if model.get("relayState"):
+        pairs.append(("relayState", _s(model.get("relayState"))))
+    if model.get("hmac"):
+        pairs.append(("hmac", _s(model.get("hmac"))))
+    cle = model.get("clientLegalEntityModel")
+    client_id = cle.get("clientId") if isinstance(cle, dict) else None
+    # Only a clientId free of URL-control characters may be built into the POST
+    # path — ``/``, ``?``, ``#``, ``\`` or whitespace could reshape the target
+    # (and divert _csrf/hmac/relayState). The real portal client is
+    # ``<uuid>@apps_vw-dilab_com``, which never carries them.
+    if not (isinstance(client_id, str) and client_id
+            and not set(client_id) & set("/?#\\ \t")):
+        client_id = None
+    action = (
+        f"/signin-service/v1/{client_id}/terms-and-conditions"
+        if client_id
+        else None
+    )
+    return pairs, action
 
 
 def _login_error(html: str) -> str | None:
@@ -1015,12 +1184,20 @@ _ODO_TS_KEY = "067f539c-85fe-3067-9c29-d63e177e3712"
 # other points share the name battery_state_report.soc (#1195).
 _LEAF_SOC_KEY = "506cb83e-f99f-3af3-bbeb-0429b69a78d9"
 _LEAF_SOC_TS_KEY = "72e1ae0b-580f-371a-b3b7-730a66df681e"
+# The current energy content (energy_contents.current_energy_content
+# .physical_value) has a time of its own too: the car_captured_utc_timestamp
+# entry under this key. That entry is also a running capture marker in the list
+# (see _CAPTURED_NAME_HINTS); the pair does not change that, it only gives the
+# energy value this one time as its own. Paired by KEY only, never by name.
+_ENERGY_KEY = "84e64812-6eaa-3477-b587-0c5b02d8446f"
+_ENERGY_TS_KEY = "12c88f08-e0f5-3798-9b69-ab3d38ccbad8"
 _PAIRED_TS_BY_VALUE_KEY: dict[str, str] = {
     "ac1108b1-b8cc-3db9-a663-03d387e42223": _SOC_TS_KEY,  # battery_level_HV.value
     "2a9de7f7-a846-3d18-9883-650de9c4e4e1": _SOC_TS_KEY,  # battery_level_HV.state
     "30cc36fd-71ca-3c09-9296-e94ebd47bd2b": _ODO_TS_KEY,  # mileage.value
     "a04d086d-70bb-30c2-8361-68da66b4fd97": _ODO_TS_KEY,  # mileage.state
     _LEAF_SOC_KEY: _LEAF_SOC_TS_KEY,  # battery_state_report.soc
+    _ENERGY_KEY: _ENERGY_TS_KEY,  # energy_contents.current_energy_content.physical_value
 }
 _PAIRED_TS_BY_NAME: dict[str, str] = {
     "battery_level_hv.value": _SOC_TS_KEY,
@@ -1032,7 +1209,17 @@ _PAIRED_VALUE_UUIDS: frozenset[str] = frozenset({
     "ac1108b1-b8cc-3db9-a663-03d387e42223",  # battery_level_HV.value
     "30cc36fd-71ca-3c09-9296-e94ebd47bd2b",  # mileage.value
     _LEAF_SOC_KEY,  # battery_state_report.soc
+    # Its label does not end in ".value", so without this line the uniqueness
+    # guard in _collect_paired_ts would never count the energy values.
+    _ENERGY_KEY,  # energy_contents.current_energy_content.physical_value
 })
+# #2096 — targets that record a capture time ONLY when it is the value's own
+# (a key pair, or a real per-point stamp: the walker gives a direct stamp
+# precedence over a pair). A stamp inherited from a running capture marker is
+# not recorded at all: it would add an entry to ``field_captured_ts`` for every
+# portal car, and the readers of that map (capture age, last_seen) take the
+# newest entry.
+_OWN_STAMP_ONLY_TARGETS: frozenset[str] = frozenset({"battery_available_kwh"})
 # Targets whose ``data_captured_at`` is shown only when the stamp is the value's
 # OWN (paired, or a real per-point stamp), never when it was borrowed from a
 # neighbouring capture entry. The stamp itself is recorded either way; the
@@ -1041,7 +1228,8 @@ _DISPLAY_OWN_STAMP_TARGETS: frozenset[str] = frozenset({"battery_soc", "odometer
 # #1881 — targets whose OWN stamp is marked for ``reconcile`` only. Only an own
 # stamp gets an entry (False); a borrowed one gets none. The display skips a
 # stamp only on True, so what a sensor shows does not change for these.
-_GUARD_OWN_STAMP_TARGETS: frozenset[str] = frozenset({"climatisation_state"})
+# #2072 — ``range_km`` joins: reconcile compares its own time with volkswagen.de.
+_GUARD_OWN_STAMP_TARGETS: frozenset[str] = frozenset({"climatisation_state", "range_km"})
 
 
 def _collect_paired_ts(payload: Any) -> dict[str, float]:
@@ -1131,7 +1319,7 @@ _MAPPED_UUIDS: frozenset[str] = frozenset({
     "0a18a053-b4b0-3db1-be44-a6c5dba629b1",  # SoC fallback (Skoda-ish per openWB)
     "f89ed652-d104-3fa6-b7e2-ab7543309e7b",  # SoC fallback
     "506cb83e-f99f-3af3-bbeb-0429b69a78d9",  # SoC fallback
-    "153e8c40-4c6c-3c17-a11b-0ecc35d55b81",  # range (primary per openWB — we lacked it)
+    "153e8c40-4c6c-3c17-a11b-0ecc35d55b81",  # cruising_range_combined (catalogue v2.0.0; openWB mislabels it "primary")
     "41c0805c-43e5-313e-9dfb-356cb8d20f7c",  # odometer (primary per openWB)
     "30cc36fd-71ca-3c09-9296-e94ebd47bd2b",  # odometer fallback
 })
@@ -1385,6 +1573,7 @@ def _walk_fields(
     paired_ts = _collect_paired_ts(payload)  # #2096: key-paired capture times
     # #2096 — names whose current best candidate has a key-paired time.
     paired_best: set[str] = set()
+    climate_candidates: dict[str, list[tuple[float | None, str]]] = {}
 
     def add(
         name: Any,
@@ -1395,11 +1584,18 @@ def _walk_fields(
         ts_shown_inherited: bool | None = None,
         point_uuid: str = "",
         paired: bool = False,
+        point_has_own_time: bool = False,
     ) -> None:
         if not (isinstance(name, str) and name and value is not None):
             return
         if not isinstance(value, (str, int, float, bool)):
             return
+        if name == "climatisation_state" and isinstance(value, str):
+            state = value.strip().upper().replace("CLIMATISATION_STATE_", "")
+            if state and state != "INVALID" and not _is_sentinel(name, value):
+                climate_candidates.setdefault(state, []).append(
+                    (ts if point_has_own_time else None, value)
+                )
         vc = counts.setdefault(name, {})
         vc[str(value)] = vc.get(str(value), 0) + 1
         if point_uuid:
@@ -1609,6 +1805,7 @@ def _walk_fields(
                 add(
                     fname, node.get("value"), ts, ts_real, ts_inh,
                     point_uuid=_point_uuid, paired=_paired and not _generic,
+                    point_has_own_time=own_ts,
                 )
                 # v2.17.4/v2.17.5 — when the leaf name is a GENERIC token, also key
                 # by the per-point ``key`` UUID so points that collide on a bare
@@ -1739,6 +1936,48 @@ def _walk_fields(
                 if prev is not None:
                     best[name] = (winner, prev[1], prev[2], prev[3], prev[4])
                 del _contested_out[name]
+    # #1881: list order, count and a nearby archive marker cannot tell an
+    # old climate reading from a new one. Require a unique newest state,
+    # and a plausible directly attached time from every candidate.
+    if len(climate_candidates) > 1:
+        climate_name = "climatisation_state"
+        paired_best.discard(climate_name)
+        latest_plausible = time.time() + SOC_TS_FUTURE_MARGIN_S
+        own = [
+            (stamp, state, raw)
+            for state, points in climate_candidates.items()
+            for stamp, raw in points
+            if stamp is not None and 0 < stamp <= latest_plausible
+        ]
+        latest = max((stamp for stamp, _, _ in own), default=float("-inf"))
+        latest_states = {state for stamp, state, _ in own if stamp == latest}
+        if (
+            len(own) == sum(map(len, climate_candidates.values()))
+            and len(latest_states) == 1
+        ):
+            raw = min(raw for stamp, _, raw in own if stamp == latest)
+            best[climate_name] = (raw, latest, True, False, False)
+            if _contested_out is not None:
+                _contested_out.pop(climate_name, None)
+        else:
+            # A climate-only archive still arrived: retain an empty leaf,
+            # but expose neither a guessed state nor any borrowed time.
+            best[climate_name] = ("", float("-inf"), False, False, False)
+            if _contested_out is not None:
+                _contested_out[climate_name] = set(climate_candidates)
+    # #2744 — the climate ETA (``remaining_climate_time``) belongs to a specific
+    # climate reading. When the portal ships several conflicting ETAs with no
+    # resolvable newest (no own per-point time), the no-timestamp last-wins
+    # fallback picks one by ARRAY ORDER, so the same records in a different
+    # export order read 0 min vs 25 min (ID.Buzz, #2744). Withhold a contested
+    # ETA (retain an empty leaf) so the field reads unavailable instead of
+    # flipping with list order — the same ambiguity-over-guess rule already
+    # applied to ``climatisation_state`` just above. A unanimous or
+    # mode-resolved ETA is not contested and still shows.
+    if _contested_out is not None:
+        for _eta in ("remaining_climate_time", "remaining_climatisation_time"):
+            if len(_contested_out.get(_eta, ())) > 1 and _eta in best:
+                best[_eta] = ("", float("-inf"), False, False, False)
     if _uuid_out is not None:
         # #2204 — only the keys of the points that sent the value the row shows,
         # taken after the #1088 mode pass above, which can change that value.
@@ -1997,6 +2236,51 @@ def _parse_pers_location(value: Any) -> tuple[float | None, float | None]:
         lon = float(pair[1])
     except (ValueError, TypeError):
         return (None, None)
+    if (
+        -90.0 <= lat <= 90.0
+        and -180.0 <= lon <= 180.0
+        and not (lat == 0.0 and lon == 0.0)
+    ):
+        return (lat, lon)
+    return (None, None)
+
+
+def _whole_number(raw: Any) -> bool:
+    """True for an integer reading (``50800000`` / ``"50800000"``), not ``"50.8"``."""
+    return re.fullmatch(r"[+-]?[0-9]+", str(raw).strip()) is not None
+
+
+def _coord_pair(lat_raw: Any, lon_raw: Any) -> tuple[float | None, float | None]:
+    """#2742/#2706 — validate two SEPARATE scalar coordinate leaves into a
+    ``(lat, lon)`` in degrees.
+
+    The structured (``location.latitude.value`` + ``location.longitude.value``)
+    and flat (``latitude``/``longitude``) continuous-export position forms ship
+    the coordinates as separate leaves, not the bracketed ``persLocation`` string.
+    Same acceptance rule as :func:`_parse_pers_location`: a well-formed, in-range
+    pair that is not the ``0,0`` null-island, else ``(None, None)``.
+
+    Integer MICRODEGREES are scaled to degrees first. Confirmed on one raw ID.7
+    export (#2742, @VasekCZ81): both structured leaves were 8-digit integers that
+    matched the parked position once divided by 1,000,000. VW's 2.0.0 catalog
+    agrees: it types those leaves as ``int`` and gives its ``Latitude`` /
+    ``Longitude`` points the unit ``microdegrees``. [Inference] for the flat
+    lower-case leaves, whose raw values nobody has shown yet.
+
+    Only a pair of WHOLE numbers that cannot be degrees is scaled, and both axes
+    together, so a decimal-degree pair is read as before. Whatever is still out
+    of range after scaling is dropped: an unknown encoding yields no fix.
+    """
+    lat = _to_float(lat_raw)
+    lon = _to_float(lon_raw)
+    if lat is None or lon is None:
+        return (None, None)
+    if (
+        (abs(lat) > 90.0 or abs(lon) > 180.0)
+        and _whole_number(lat_raw)
+        and _whole_number(lon_raw)
+    ):
+        lat, lon = lat / 1_000_000, lon / 1_000_000
     if (
         -90.0 <= lat <= 90.0
         and -180.0 <= lon <= 180.0
@@ -2434,6 +2718,11 @@ _IS_SET_METADATA_CONTAINERS: tuple[str, ...] = (
     "acknowledge",
     "battery_level_HV",
     "enginehood",
+    # #2457/#2486/#2512: the primary cruising-range estimate is an already-mapped
+    # range source (see estimatedcruisingrangeprimary.value below) and already
+    # supplies a .state companion (_STATE_COMPANION_CONTAINERS); consume its
+    # .is_set present-flag as metadata too, for the same reason.
+    "estimatedcruisingrangeprimary",
     "hvbatterytemperature",
     "mileage",
     "outdoor_temperature",
@@ -2522,6 +2811,10 @@ def map_dataset_to_vehicle_data(
             # leaf that carries no timestamp still needs to be nameable.
             d.field_source_leaf[attr] = chosen
             ts = (field_ts or {}).get(chosen)
+            if attr in _OWN_STAMP_ONLY_TARGETS and (
+                field_ts_inherited is None or chosen in field_ts_inherited
+            ):
+                ts = None  # borrowed from a neighbouring entry: not recorded
             if ts is not None:
                 iso = _epoch_or_iso(str(ts))
                 if iso:
@@ -2539,6 +2832,8 @@ def map_dataset_to_vehicle_data(
                         and chosen not in (field_ts_inherited or ())
                     ):
                         d.field_captured_inherited[attr] = False
+        if attr in _OWN_STAMP_ONLY_TARGETS:
+            return  # #2096: the stamp is all that is added for these targets
         for cand in [c for c in (chosen, *names) if c]:
             vals = (contested or {}).get(cand)
             if vals and len(vals) > 1:
@@ -2617,7 +2912,427 @@ def map_dataset_to_vehicle_data(
         val = first(*names, record_as=record_as)
         return val, _matched[0]
 
-    def first_freshest(*names: str, record_as: str | None = None) -> str | None:
+    def first_idx(prefix: str, index: int, leaf: str) -> str | None:
+        """Read one item of the 2026-12 array dialect.
+
+        The continuous export switched several datasets from flat names
+        (``open_state_front_left_door``) to ``dataset.[n].field``. Older exports
+        and some cars use ``dataset.n.field``; try both and let ``first()``
+        consume every present spelling so the Scout stays quiet.
+        """
+        return first(
+            f"{prefix}.[{index}].{leaf}",
+            f"{prefix}.{index}.{leaf}",
+            f"{prefix}[{index}].{leaf}",
+        )
+
+    def _map_2026_12_array_dialect(data: VehicleData) -> None:
+        """Fill existing fields from the 2026-12-15 array-shaped export.
+
+        Observed live in the continuous export of 2026-12-15 (not in the V6.0
+        data dictionary yet). This is a fill-if-empty fallback: the old flat
+        dialect keeps winning where a car still sends it. Every new leaf is
+        consumed through ``first_idx``/``first`` even when it has no target, so
+        the Vehicle Data Scout stops filing them without inventing entities.
+        """
+        _slots = ("frontLeft", "frontRight", "rearLeft", "rearRight")
+        _slot_by_position = {
+            "FIRST_ROW_LEFT": "frontLeft",
+            "FIRST_ROW_RIGHT": "frontRight",
+            "SECOND_ROW_LEFT": "rearLeft",
+            "SECOND_ROW_RIGHT": "rearRight",
+        }
+
+        def _as_bool(raw: Any) -> bool | None:
+            text = str(raw).strip().lower()
+            if text in ("true", "1", "open", "opened"):
+                return True
+            if text in ("false", "0", "closed"):
+                return False
+            return None
+
+        def _slot(prefix: str, index: int) -> str:
+            pos = first_idx(prefix, index, "position")
+            return _slot_by_position.get(
+                str(pos or "").strip().upper(), _slots[index]
+            )
+
+        # doors.[i] -> open/locked/safe/state/position. Index 0 carries no
+        # position on the reference car, so the fixed order is the fallback.
+        _locks: dict[str, bool] = {}
+        _door_opened: dict[str, bool] = {}
+        for index in range(4):
+            slot = _slot("doors", index)
+            opened = _as_bool(first_idx("doors", index, "open"))
+            if opened is not None:
+                _door_opened[slot] = opened
+            locked = _as_bool(first_idx("doors", index, "locked"))
+            if locked is not None:
+                _locks[slot] = locked
+            first_idx("doors", index, "safe")
+            first_idx("doors", index, "state")
+            # #1816: consume the per-slot present-flag of this already-mapped,
+            # named container as metadata (no entity, no inferred state) so the
+            # Scout stops re-filing it. Named-container only, exactly like the
+            # flat _IS_SET_METADATA_CONTAINERS set — an unidentified container's
+            # is_set still surfaces, per the no-suppression policy.
+            first_idx("doors", index, "is_set")
+        # #2554 — on some cars (MEB) the portal never sends ``open=false`` for a
+        # shut door; a stale ``open=true`` then sticks on a locked, parked car.
+        # Trust a ``true`` only when a sibling door reports an explicit ``false``,
+        # proof that this car does send ``false`` here. Without that proof the
+        # slot is left unknown rather than reported open. An explicit ``false`` is
+        # always trusted. (The upstream HA_VAG-EU-Data-Act project reached the
+        # same verdict: a bare ``open=true`` on these payloads is not trustworthy.)
+        _door_false_seen = any(v is False for v in _door_opened.values())
+        for slot, opened in _door_opened.items():
+            if slot in data.doors_individual:
+                continue
+            if opened and not _door_false_seen:
+                continue
+            data.doors_individual[slot] = opened
+        if data.doors_individual and data.doors_open is None:
+            data.doors_open = any(data.doors_individual.values())
+        if data.doors_locked is None and len(_locks) == 4:
+            data.doors_locked = all(_locks.values())
+
+        # windows.[i] -> open/position/state. True means CLOSED in the model.
+        _window_opened: dict[str, bool] = {}
+        for index in range(4):
+            slot = _slot("windows", index)
+            opened = _as_bool(first_idx("windows", index, "open"))
+            if opened is not None:
+                _window_opened[slot] = opened
+            first_idx("windows", index, "state")
+            first_idx("windows", index, "is_set")  # #1816: present-flag, as doors above
+            # #1816: the open-percentage companion of this already-mapped window
+            # slot (#2487 ships windows.[*].percent_open); metadata, no entity.
+            first_idx("windows", index, "percent_open")
+        # #2554 — same stuck-``true`` guard as the doors above: a window
+        # ``open=true`` is trusted only when a sibling reports an explicit
+        # ``open=false``. The model stores ``not opened`` (True == CLOSED).
+        _window_false_seen = any(v is False for v in _window_opened.values())
+        for slot, opened in _window_opened.items():
+            if slot in data.windows_individual:
+                continue
+            if opened and not _window_false_seen:
+                continue
+            data.windows_individual[slot] = not opened
+        if data.windows_individual and data.windows_open is None:
+            data.windows_open = any(
+                value is False for value in data.windows_individual.values()
+            )
+
+        # plug_states.[0] -> the charging plug shape used by the existing
+        # plug_connected/plug_lock_state/plug_state fields.
+        plug = first_idx("plug_states", 0, "plug_connection_state")
+        if plug is not None:
+            token = str(plug).strip().upper()
+            if data.plug_connected is None:
+                if "DISCONNECTED" in token:
+                    data.plug_connected = False
+                elif "CONNECTED" in token:
+                    data.plug_connected = True
+            if data.plug_state is None:
+                data.plug_state = plug
+        plug_lock = first_idx("plug_states", 0, "lock_state")
+        if plug_lock is not None and data.plug_lock_state is None:
+            data.plug_lock_state = plug_lock
+        # #2435: array indices do not identify primary/secondary ports. Keep
+        # these documented details as separate read-only observations, without
+        # overwriting old flat values or duplicating connection/lock mapping.
+        plug_candidates: dict[tuple[int, str], list[tuple[str, str]]] = {}
+        for key, raw in fields.items():
+            match = re.fullmatch(
+                r"plug_states(?:\.\[(0|[1-9][0-9]{0,2})\]|"
+                r"\[(0|[1-9][0-9]{0,2})\]|\.(0|[1-9][0-9]{0,2}))"
+                r"\.(flap_lock_state|infrastructure_state|plug_position)", key
+            )
+            if match is not None:
+                index = int(next(v for v in match.groups()[:3] if v is not None))
+                plug_candidates.setdefault((index, match[4]), []).append((key, raw))
+        details: dict[int, dict[str, int | str]] = {}
+        enum_specs = {
+            "flap_lock_state": ("FLAP_LOCK_STATE_", {"LOCKED", "UNLOCKED", "ERROR"}),
+            "infrastructure_state": ("INFRASTRUCTURE_STATE_", {"UNAVAILABLE", "READY", "ACTIVE"}),
+            "plug_position": ("PLUGPOSITION_", {
+                "FRONTLEFT1", "FRONTLEFT2", "FRONTRIGHT1", "FRONTRIGHT2",
+                "REARLEFT1", "REARLEFT2", "REARRIGHT1", "REARRIGHT2", "FRONT",
+            }),
+        }
+        for (index, leaf), candidates in plug_candidates.items():
+            # Different spellings of a slot may coexist; don't pick one
+            # arbitrarily when readings disagree.
+            if any(contested and len(contested.get(key, set())) > 1 for key, _ in candidates):
+                continue
+            values = {raw for _, raw in candidates}
+            if len(values) != 1:
+                continue
+            raw = next(iter(values))
+            prefix, allowed = enum_specs[leaf]
+            if not isinstance(raw, str) or not raw.startswith(prefix):
+                continue
+            token = raw.removeprefix(prefix)
+            if token not in allowed:
+                continue
+            details.setdefault(index, {"plug_index": index})[leaf] = token
+            used.update(key for key, _ in candidates)
+        data.eu_data_act_plug_details = [details[i] for i in sorted(details)]
+
+        # #2636: consumption_values.[i] -> consumption per speed-threshold band.
+        # Read-only diagnostic keyed on the reported speed_threshold_index (the
+        # semantic index), NOT the array position. The unit of ``consumption`` is
+        # not documented in any dictionary version, so nothing is derived -- the
+        # raw float is surfaced as-is. consumption_value_type (PSD/REAL/...)
+        # qualifies the whole set and is consumed + surfaced as context, not as
+        # its own entity. Grounded in the 2026-12-15 array-dialect diagnostics.
+        cv_raw: dict[int, dict[str, str]] = {}
+        cv_keys: dict[int, set[str]] = {}
+        for key, raw in fields.items():
+            cv_match = re.fullmatch(
+                r"consumption_values(?:\.\[(0|[1-9][0-9]{0,2})\]|"
+                r"\[(0|[1-9][0-9]{0,2})\]|\.(0|[1-9][0-9]{0,2}))"
+                r"\.(consumption|speed_threshold_index)", key
+            )
+            if cv_match is None:
+                continue
+            # A slot reported under disagreeing sources is not trusted.
+            if contested and len(contested.get(key, set())) > 1:
+                continue
+            idx = int(next(v for v in cv_match.groups()[:3] if v is not None))
+            cv_raw.setdefault(idx, {})[cv_match[4]] = raw
+            cv_keys.setdefault(idx, set()).add(key)
+        cv_entries: list[tuple[int, float, set[str]]] = []
+        for idx, cv_leaves in cv_raw.items():
+            threshold = _to_int(cv_leaves.get("speed_threshold_index"))
+            consumption = _to_float(cv_leaves.get("consumption"))
+            if threshold is None or threshold < 1 or consumption is None:
+                continue
+            cv_entries.append((threshold, consumption, cv_keys[idx]))
+        # Two array slots claiming the SAME semantic index are ambiguous; drop
+        # that index rather than pick one arbitrarily (same spirit as the plug
+        # slot consistency gate above).
+        seen = [t for t, _, _ in cv_entries]
+        cv_final: dict[int, tuple[dict[str, float | int], set[str]]] = {}
+        for threshold, consumption, keyset in cv_entries:
+            if seen.count(threshold) != 1:
+                continue
+            cv_final[threshold] = (
+                {"speed_threshold_index": threshold, "consumption": consumption},
+                keyset,
+            )
+        if cv_final:
+            data.eu_data_act_consumption_values = [
+                cv_final[t][0] for t in sorted(cv_final)
+            ]
+            for t in cv_final:
+                used.update(cv_final[t][1])
+        # #2812: consumption_value_type qualifies the per-band consumption set,
+        # but the 5.16.0 export also sends it standalone with no
+        # consumption_values array at all. Consume and surface it on the same
+        # context attribute either way (known metadata, feeds no entity of its
+        # own) so the Scout stops re-filing it. The flat ``driving_mode`` leaf
+        # shipped beside it is deliberately left in raw_unmapped_fields as a
+        # genuine discovery under #1816 (the no-suppression policy, test_4712).
+        value_type = first(
+            "consumption_value_type",
+            record_as="eu_data_act_consumption_value_type",
+        )
+        if value_type is not None:
+            data.eu_data_act_consumption_value_type = str(value_type)
+
+        # service_maintenances.[i] -> due_in_time.current_value / service_type.
+        # The two items are filled unevenly; consume both fields on both.
+        for index in range(2):
+            due = first_idx(
+                "service_maintenances", index, "due_in_time.current_value"
+            )
+            if due is not None and data.service_due_in_days is None:
+                days = _to_int(due)
+                if days is not None:
+                    data.service_due_in_days = -days if days < 0 else days
+                    if data.service_due_at is None:
+                        data.service_due_at = data.service_due_in_days
+            first_idx("service_maintenances", index, "service_type")
+            # #1816: the unit companion of due_in_time (one of the eight per-car
+            # unit points, see the miles-scaling note above); consume it as
+            # metadata, exactly as the cruising_ranges.[*].unit companion below.
+            first_idx("service_maintenances", index, "due_in_time.unit")
+            # #1816: the restriction-reason companion of due_in_time
+            # (RESTRICTION_REASON_NOT_CALCULATED when the car cannot yet compute
+            # the interval) — metadata beside the already-mapped service item,
+            # same treatment as .unit. Grounded in the 2026-12-15 diagnostics of
+            # #2464, #2470 and #2484.
+            first_idx("service_maintenances", index, "due_in_time.restriction_reason")
+
+        # battery_state_report.cruising_ranges.[0] -> range fallback. Only a
+        # KM reading; never overwrite an existing value from the old dialect.
+        cruising = first_idx(
+            "battery_state_report.cruising_ranges", 0, "range"
+        )
+        engine = first_idx(
+            "battery_state_report.cruising_ranges", 0, "engine_type"
+        )
+        unit = first_idx("battery_state_report.cruising_ranges", 0, "unit")
+        range_km = _to_int(cruising)
+        if (
+            range_km is not None
+            and "KM" in str(unit or "").strip().upper()
+        ):
+            if (
+                data.electric_range_km is None
+                and "ELECTRIC" in str(engine or "").strip().upper()
+            ):
+                data.electric_range_km = range_km
+            if data.range_km is None:
+                data.range_km = range_km
+
+        # #2435: keep complete, reported engine-range slots independent of
+        # the legacy index-0 fallback and headline/primary/secondary ranges.
+        # A slot index is not an engine priority. Accept only the observed KM
+        # unit and the seven valid indexed engine tokens in the data dictionary
+        # (docs/EU_DATA_ACT_DATA_DICTIONARY.md, cruising_ranges.engine_type).
+        # The JSON catalogue types range as number; preserve fractional values
+        # rather than rounding this observation into a legacy range sensor.
+        range_slots: dict[int, dict[str, list[tuple[str, str]]]] = {}
+        for key, raw in fields.items():
+            match = re.fullmatch(
+                r"battery_state_report\.cruising_ranges"
+                r"(?:\.\[(0|[1-9][0-9]{0,2})\]|"
+                r"\[(0|[1-9][0-9]{0,2})\]|\.(0|[1-9][0-9]{0,2}))"
+                r"\.(range|engine_type|unit)", key
+            )
+            if match is not None:
+                index = int(next(v for v in match.groups()[:3] if v is not None))
+                range_slots.setdefault(index, {}).setdefault(match[4], []).append((key, raw))
+
+        reported_ranges: list[dict[str, int | float | str]] = []
+        engine_types = {
+            "ENGINE_TYPE_TYPE_IS_ELECTRIC", "ENGINE_TYPE_TYPE_IS_GAS",
+            "ENGINE_TYPE_TYPE_IS_PETROL", "ENGINE_TYPE_PETROL_DIESEL",
+            "ENGINE_TYPE_PETROL_GASOLINE", "ENGINE_TYPE_GAS_CNG",
+            "ENGINE_TYPE_GAS_LPG",
+        }
+        for index, leaves in sorted(range_slots.items()):
+            if set(leaves) != {"range", "engine_type", "unit"}:
+                continue
+            candidates = [pair for pairs in leaves.values() for pair in pairs]
+            if any(contested and len(contested.get(key, set())) > 1 for key, _ in candidates):
+                continue
+            if any(len({raw for _, raw in pairs}) != 1 for pairs in leaves.values()):
+                continue
+            raw_range = leaves["range"][0][1]
+            engine_type = leaves["engine_type"][0][1]
+            unit = leaves["unit"][0][1]
+            distance = _to_float(raw_range)
+            if (
+                unit != "RANGE_UNIT_KM"
+                or engine_type not in engine_types
+                or distance is None
+                or distance < 0
+                or _is_sentinel(leaves["range"][0][0], raw_range)
+            ):
+                continue
+            reported_ranges.append({
+                "range_index": index,
+                "range_km": distance,
+                "engine_type": engine_type,
+            })
+            used.update(key for key, _ in candidates)
+        data.eu_data_act_cruising_ranges = reported_ranges
+
+        # aggregated_driver_notifications.[i] -> count only. The export carries
+        # no subject/severity, so last_notification_subject stays unset.
+        notifications = 0
+        for index in range(50):
+            notification_id = first_idx(
+                "aggregated_driver_notifications", index, "notification_id"
+            )
+            timestamp = first_idx(
+                "aggregated_driver_notifications", index, "timestamp"
+            )
+            history = first_idx(
+                "aggregated_driver_notifications",
+                index,
+                "is_history_notification",
+            )
+            # #1816: consume the two present-flag companions of each notification
+            # (the export carries no subject/severity, so they feed no entity) so
+            # the Scout stops re-filing them on every poll.
+            # #2807: do this at EVERY index, not only up to the first gap. The
+            # continuous export is sparse — a car carried a full notification at
+            # [0] and companion-only entries at [3] and [6] (no id/timestamp) —
+            # and the old `break` on the first id/timestamp/history-less index
+            # left those higher companions unconsumed, so the Scout re-filed them
+            # on 5.16.0. An index that carries a real notification still counts.
+            first_idx(
+                "aggregated_driver_notifications", index, "is_active_notification"
+            )
+            first_idx(
+                "aggregated_driver_notifications", index, "is_filtered_notification"
+            )
+            if (
+                notification_id is not None
+                or timestamp is not None
+                or history is not None
+            ):
+                notifications += 1
+        if notifications and data.notifications_count is None:
+            data.notifications_count = notifications
+
+        # Read-only datasets with no target yet: consume them so the Scout stays
+        # quiet. They remain visible in the raw diagnostics.
+        for index in range(10):
+            first_idx(
+                "setup_speed_thresholds", index, "speed_threshold_index"
+            )
+            first_idx(
+                "setup_speed_thresholds",
+                index,
+                "speed_threshold.physical_value",
+            )
+            first_idx(
+                "setup_speed_thresholds", index, "speed_threshold.value_type"
+            )
+        for index in range(4):
+            first_idx("setup_speed_limits", index, "driving_mode_type")
+            first_idx("setup_speed_limits", index, "speed_limit.physical_value")
+            first_idx("setup_speed_limits", index, "speed_limit.value_type")
+        for index in range(10):
+            first_idx("timers", index, "timer_id")
+            first_idx("timers", index, "activation_state")
+
+        # #2636: raw per-ECU CAN signals the array dialect mirrors under their
+        # internal mnemonics (``<signal>_XIX_<module>_XIX_<platform>``). Each
+        # duplicates a value an existing sensor already shows -- odometer_km,
+        # current_speed_kmh, cabin_temp, and the clamp/terminal cluster (#2613)
+        # -- so consume them as metadata to stop the Scout re-filing them; they
+        # stay in the raw diagnostics download. Anchored on each mnemonic prefix,
+        # NOT a broad ``_XIX_`` match, so an unrelated new signal still surfaces
+        # for discovery. The odometer one is DELIBERATELY not fed into
+        # odometer_km: a misparsed high value would ratchet a TOTAL_INCREASING
+        # sensor irreversibly, and odometer_km already has a stable
+        # UUID-grounded source (confirmed with two independent model families).
+        _xix_redundant = (
+            "KBI_Kilometerstand_XIX_",  # odometer -> odometer_km
+            "ESP_v_Signal_XIX_",        # road speed -> current_speed_kmh
+            "KL_Innen_Temp_XIX_",       # cabin temperature -> cabin_temp
+            "ZAS_Kl_15_XIX_",           # terminal 15 -> clamp cluster (#2613)
+        )
+        for key in list(fields):
+            if key not in used and any(key.startswith(p) for p in _xix_redundant):
+                used.add(key)
+
+        # Top-level aggregate ``open`` is left untouched on purpose: its
+        # semantics are not confirmed (it was true while doors_open and
+        # windows_open were both false), and the existing Scout policy keeps an
+        # ambiguous bare ``open`` visible rather than suppressing it.
+
+    def first_freshest(
+        *names: str,
+        record_as: str | None = None,
+        accept: Callable[[str, str], bool] | None = None,
+    ) -> str | None:
         """Like ``first()``, but when the SAME datum is reported under multiple
         DIFFERENT-source aliases that disagree, pick the FRESHEST by capture
         time instead of the first in list order (#465, Arno-MA-73: portal SoC
@@ -2629,9 +3344,12 @@ def map_dataset_to_vehicle_data(
         different-timestamped sources conflict does freshness decide. A candidate
         WITH a timestamp always beats one without. Same sentinel-skip + used /
         synonym bookkeeping as ``first()`` (every present alias is consumed).
+        ``accept`` excludes unusable candidates before ranking without re-exposing
+        their already-mapped fields to the Scout.
         """
         # (ts, -idx, name, value): newest ts wins; ties keep the FIRST-listed name.
         cands: list[tuple[float, int, str, str]] = []
+        excluded: set[str] = set()
         for idx, n in enumerate(names):
             if n not in fields:
                 continue
@@ -2646,6 +3364,9 @@ def map_dataset_to_vehicle_data(
             for other in syn.get(n, frozenset()):
                 if other in fields:
                     used.add(other)
+            if accept is not None and not accept(n, val):
+                excluded.add(n)
+                continue
             ts = (field_ts or {}).get(n)
             cands.append((ts if ts is not None else float("-inf"), -idx, n, val))
         if not cands:
@@ -2661,7 +3382,7 @@ def map_dataset_to_vehicle_data(
                 [(c[2], c[3], None if c[0] == float("-inf") else c[0]) for c in cands],
                 best[2], best[3],
             )
-        _record(record_as, best[2], names)
+        _record(record_as, best[2], tuple(n for n in names if n not in excluded))
         _matched[0] = best[2]
         return best[3]
 
@@ -2740,9 +3461,14 @@ def map_dataset_to_vehicle_data(
     # — value 36 VALID vs the contested leaf's stale 18). Prefer it. Inert for the
     # vast majority of cars that don't ship the HV pair or mark it non-VALID
     # (falls through to the existing freshness resolution unchanged).
-    _hv_state = first("battery_level_HV.state")
-    _hv_val = _to_int(first("battery_level_HV.value",
-                            "battery_level_HV.battery_level_HV.value"))
+    _hv_names = (
+        "battery_level_HV.value",
+        "battery_level_HV.battery_level_HV.value",
+        "ac1108b1-b8cc-3db9-a663-03d387e42223",
+    )
+    _hv_state = first("battery_level_HV.state", "battery_level_HV.battery_level_HV.state")
+    _hv_raw = first(*_hv_names)
+    _hv_val = _to_int(_hv_raw)
     _hv_val_src = _matched[0]  # #2096: the time and leaf go with this entry
     _hv_soc = (
         _hv_val
@@ -2808,45 +3534,33 @@ def map_dataset_to_vehicle_data(
                         "0a18a053-b4b0-3db1-be44-a6c5dba629b1",
                         "f89ed652-d104-3fa6-b7e2-ab7543309e7b",
                         "506cb83e-f99f-3af3-bbeb-0429b69a78d9")
-    _leaf_soc = _to_int(first_freshest(*_soc_names, record_as="battery_soc"))
-    # #1179-1183 — evaluate first_freshest() UNCONDITIONALLY so every SoC alias
-    # present in the dataset is consumed into ``used`` (and thus leaves
-    # raw_unmapped_fields / the Scout), even when the VALID-gated HV level below
-    # overrides the VALUE. The old ``_hv_soc if ... else first_freshest(...)``
-    # short-circuit meant a car shipping a VALID battery_level_HV pair never ran
-    # first_freshest, leaking its co-present battery_state_report.soc leaf to the
-    # Scout as a "new field" on every poll (six duplicate issues in a day). #1088
-    # value-preference (VALID HV wins) is unchanged.
-    # #1403 grounding — a percentage outside 0..100 is not a reading. The
-    # VALID-gated HV pair above already screens its own value exactly this way
-    # (``0 <= _hv_val <= 100``); the leaf chain never did, so a car shipping the
-    # classic CAN "signal not available" byte published it as a charge level:
-    # measured ``soc=255`` -> battery_soc 255 and ``soc=310`` -> 310, on a sensor
-    # declaring device_class BATTERY + state_class MEASUREMENT, so the nonsense
-    # also entered long-term statistics. 65535 was already caught globally
-    # (_GLOBAL_SENTINELS), 255 was not. Screened here rather than in
-    # _FIELD_SENTINELS because the invariant belongs to the QUANTITY, not to a
-    # field-name substring: the SoC aliases run from "soc" to
-    # "battery_level_HV.value" and no common needle covers them. Dropped, never
-    # clamped -- 255 means "unavailable", and clamping would publish a
-    # confident 100%. Screened before the HV/leaf choice so a garbage leaf can
-    # never mask a good HV reading (and vice versa).
-    if _leaf_soc is not None and not 0 <= _leaf_soc <= 100:
-        _LOGGER.debug(
-            "EU Data Act: implausible SoC %s dropped (outside 0-100)", _leaf_soc,
-        )
-        _leaf_soc = None
+    # Filter before ranking: a newer invalid value must not mask an older usable
+    # one. With an explicitly invalid state, exclude the same physical HV
+    # point through all of its aliases, but keep an independent legacy hv_soc
+    # point and preserve the existing fallback when no validity flag was sent.
+    _excluded_hv: set[str] = set()
+    if _hv_state is not None and str(_hv_state).strip().upper() != "VALID":
+        _excluded_hv.update(_hv_names)
+        for _hn in _hv_names:
+            _excluded_hv.update(syn.get(_hn, ()))
+
+    def _soc_candidate(name: str, value: str) -> bool:
+        pct = _to_int(value)
+        return name not in _excluded_hv and pct is not None and 0 <= pct <= 100
+
+    # Always consume every known alias so it cannot resurface in the Scout,
+    # even if the VALID-gated HV pair below supersedes the selected candidate.
+    _leaf_soc = _to_int(first_freshest(
+        *_soc_names, record_as="battery_soc", accept=_soc_candidate,
+    ))
     soc = _hv_soc if _hv_soc is not None else _leaf_soc
     _soc_from_hv = _hv_soc is not None
     if _hv_soc is not None:
         # #2096 — the VALID HV pair and the leaf are two samples of one series,
         # taken at different times. When both carry a time of their OWN (paired
         # by key, not borrowed from a neighbour), the newer sample wins, with its
-        # value and its time together. Otherwise the HV pair wins (#1088), and
-        # the recorded time must then be the HV pair's own, not the leaf's.
-        _hv_names = ("battery_level_HV.value", "battery_level_HV.battery_level_HV.value",
-                     "ac1108b1-b8cc-3db9-a663-03d387e42223")
-
+        # value and its time together. Otherwise prefer HV (#1088), unless its
+        # time is unknown and the canonical paired leaf corroborates its value.
         def _own_ts(name: str | None) -> float | None:
             if name is None or name in (field_ts_inherited or ()):
                 return None
@@ -2862,6 +3576,7 @@ def map_dataset_to_vehicle_data(
         _pair_src: str | None = None
         _pair_val: int | None = None
         _leaf_ts: float | None = None
+        _pair_tied = False
         for _pn in _soc_names:
             if _pn in _hv_names or _pn not in (field_ts_paired or ()) or _pn not in fields:
                 continue
@@ -2871,11 +3586,24 @@ def map_dataset_to_vehicle_data(
             if _pt is not None and _pt > time.time() + SOC_TS_FUTURE_MARGIN_S:
                 _pt = None
             if _pv is not None and 0 <= _pv <= 100 and _pt is not None:
-                _pair_src, _pair_val, _leaf_ts = _pn, _pv, _pt
-                break
+                if _leaf_ts is None or _pt > _leaf_ts:
+                    _pair_src, _pair_val, _leaf_ts = _pn, _pv, _pt
+                    _pair_tied = False
+                elif _pt == _leaf_ts and _pv != _pair_val:
+                    _pair_tied = True
+        # On exact agreement a timed leaf can stand on its own; do not assign
+        # its timestamp to HV or infer agreement from matching truncated ints.
+        _corroborates_untimed_hv = (
+            _own_ts(_hv_val_src) is None
+            and _pair_src is not None
+            and _pair_src in ("battery_state_report.soc", _LEAF_SOC_KEY)
+            and _pair_src not in (contested or {})
+            and _to_float(fields.get(_pair_src)) == _to_float(_hv_raw)
+        )
         if (
-            _pair_val is not None and _hv_ts is not None and _leaf_ts is not None
-            and _leaf_ts > _hv_ts
+            not _pair_tied and _pair_val is not None
+            and _leaf_ts is not None
+            and (_corroborates_untimed_hv or (_hv_ts is not None and _leaf_ts > _hv_ts))
         ):
             soc = _pair_val
             # the recorded time, leaf and ambiguity go with the paired value;
@@ -3104,10 +3832,18 @@ def map_dataset_to_vehicle_data(
         # v2.17.4 — MEB/ID.x ships the primary range as a UUID-only "value" point.
         # The engine-type logic below still routes it correctly (electric on a
         # BEV, combustion on a PHEV), so wiring it here needs no orientation care.
-        # v2.29.x — 153e8c40 is openWB's PRIMARY range UUID (tried before
-        # 0ca40e18); we only had the fallback. Both are last-resort after names.
-        "153e8c40-4c6c-3c17-a11b-0ecc35d55b81",
+        # 153e8c40 is the catalogue's "cruising_range_combined" (v2.0.0, cluster
+        # "All Data, Breakdown"), NOT a primary-range UUID — openWB mislabels it
+        # "primary". 0ca40e18 ("Value of the primary range") is the genuine primary
+        # UUID and is tried FIRST: when a car ships both, the real primary range
+        # must win, otherwise the combined figure fills the slot and the #1970
+        # guards below then clear it as a phantom, losing the real primary. The
+        # combined UUID stays as the final fallback on purpose: on a BEV combined ==
+        # the electric range, so it fills the (electric) primary slot (pinned by the
+        # test_1970 BEV cases); on a PHEV it is a combined phantom cleared by G2/G3.
+        # Both come after the named leaves.
         "0ca40e18-0564-3eda-bcc0-7aee9ef44f04",
+        "153e8c40-4c6c-3c17-a11b-0ecc35d55b81",
     )
     primary_raw = _to_int(_pri_raw_val)
     # Scout #1803/#1795 — the companion governs the value only when it actually
@@ -3317,6 +4053,137 @@ def map_dataset_to_vehicle_data(
                          record_as="target_soc"))
     if tsoc is not None:
         d.target_soc = tsoc
+
+    # #2435: report only documented timer observations, never infer departure
+    # times, a registered/active profile or a writable timer from an array slot.
+    # A profile index, timer/window index and supplied ID are separate facts.
+    timer_slots: dict[tuple[int, int, int], dict[str, int | str | bool]] = {}
+    for key, raw in fields.items():
+        if contested and len(contested.get(key, set())) > 1:
+            continue
+        top = re.fullmatch(
+            r"timers\.\[(0|[1-9][0-9]{0,2})\]\.(timer_id|activation_state)", key
+        )
+        nested = re.fullmatch(
+            r"profile_state_report\.profiles\.\[(0|[1-9][0-9]{0,2})\]"
+            r"\.(timers|preferred_charging_times)\.\[(0|[1-9][0-9]{0,2})\]"
+            r"\.(timer_id|activation_state|charge_option|clima_option|id|"
+            r"start_time|end_time|is_activated)", key
+        )
+        if top is not None:
+            scope, profile_index, index, leaf = 0, -1, int(top[1]), top[2]
+            kind = "vehicle_timer"
+        elif nested is not None:
+            profile_index, index, leaf = int(nested[1]), int(nested[3]), nested[4]
+            scope = 1 if nested[2] == "timers" else 2
+            kind = "profile_timer" if scope == 1 else "preferred_charging_time"
+            allowed_leaves = (
+                ("timer_id", "activation_state", "charge_option", "clima_option")
+                if scope == 1 else ("id", "start_time", "end_time", "is_activated")
+            )
+            if leaf not in allowed_leaves:
+                continue
+        else:
+            continue
+        if not isinstance(raw, str):
+            continue
+        value: int | str | bool
+        if leaf in ("timer_id", "id"):
+            if not re.fullmatch(r"[1-9][0-9]?", raw):
+                continue
+            value = int(raw)
+            if value > (2 if scope == 0 else 20):
+                continue
+        elif leaf in ("start_time", "end_time"):
+            # Portal dictionary documents UTC HH:MM; keep it verbatim and
+            # leave any other time representation for future discovery.
+            if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]|24:00", raw):
+                continue
+            value = raw
+        else:
+            if raw.lower() not in ("true", "false"):
+                continue
+            value = raw.lower() == "true"
+        slot = timer_slots.setdefault((scope, profile_index, index), {"kind": kind, "index": index})
+        if profile_index >= 0:
+            slot["profile_index"] = profile_index
+        slot[leaf] = value
+        used.add(key)
+    d.eu_data_act_timer_slots = [timer_slots[k] for k in sorted(timer_slots)]
+
+    # #2435: the EU Data Act dictionary documents indexed profile SoC
+    # options (minimum 0..50, target 50..100, both in steps of ten).
+    # An index is only an array position, not a stable ID or active profile.
+    # Do not alias these leaves to the global target or the live profile list.
+    profile_soc: dict[int, dict[str, int]] = {}
+    for key, raw in fields.items():
+        match = re.fullmatch(
+            r"profile_state_report\.profiles\.\[(0|[1-9][0-9]{0,2})\]\.(minimum_soc|target_soc)",
+            key,
+        )
+        if match is None or (contested and len(contested.get(key, set())) > 1):
+            continue
+        if not isinstance(raw, str) or not re.fullmatch(r"[0-9]{1,3}(?:\.0+)?", raw):
+            continue
+        index = int(match[1])
+        value = int(raw.split(".", 1)[0])
+        is_minimum = match[2] == "minimum_soc"
+        allowed = range(0, 51, 10) if is_minimum else range(50, 101, 10)
+        if value not in allowed:
+            continue
+        profile = profile_soc.setdefault(index, {"profile_index": index})
+        profile["min_battery_soc_pct" if is_minimum else "target_soc_pct"] = value
+        used.add(key)
+    d.eu_data_act_profile_soc = [profile_soc[i] for i in sorted(profile_soc)]
+
+    # #2435: the dictionary describes a timer-specific MAX/REDUCED mode,
+    # not an amperage or the vehicle's current global AC setting.
+    profile_current: dict[int, str] = {}
+    for key, raw in fields.items():
+        match = re.fullmatch(
+            r"profile_state_report\.profiles\.\[(0|[1-9][0-9]{0,2})\]\.max_charge_current",
+            key,
+        )
+        if match is None or (contested and len(contested.get(key, set())) > 1):
+            continue
+        if raw not in ("MAX_CHARGE_CURRENT_MAX", "MAX_CHARGE_CURRENT_REDUCED"):
+            continue
+        profile_current[int(match[1])] = raw.removeprefix("MAX_CHARGE_CURRENT_")
+        used.add(key)
+    d.eu_data_act_profile_current = [
+        {"profile_index": i, "mode": profile_current[i]}
+        for i in sorted(profile_current)
+    ]
+
+    # #2435 / 2026-12-15 array dialect — the profile block also ships a profile
+    # type, per-profile options, a uuid and other leaves that the named mappers
+    # above do not claim (SoC #2442, current mode #2507, timers and preferred
+    # windows #2510). Sweep up every REMAINING uncontested
+    # profile_state_report.profiles.[n].<leaf> as a read-only diagnostic so the
+    # Vehicle Data Scout stops re-filing it. Observation only: never alias to the
+    # global target/current or the live profile list. The named families are left
+    # untouched on purpose — an invalid or contested value there stays in
+    # raw_unmapped for discovery, exactly as those mappers intend.
+    _named_profile_leaves = ("minimum_soc", "target_soc", "max_charge_current")
+    _named_profile_prefixes = ("timers.", "preferred_charging_times.")
+    profiles_raw: dict[int, dict[str, str]] = {}
+    for key, raw in fields.items():
+        m = re.fullmatch(
+            r"profile_state_report\.profiles\.\[(0|[1-9][0-9]{0,2})\]\.(.+)", key
+        )
+        if m is None or key in used:
+            continue
+        leaf = m[2]
+        if leaf in _named_profile_leaves or leaf.startswith(_named_profile_prefixes):
+            continue
+        if contested and len(contested.get(key, set())) > 1:
+            continue
+        used.add(key)
+        if isinstance(raw, str) and raw != "":
+            profiles_raw.setdefault(int(m[1]), {})[leaf] = raw
+    d.eu_data_act_profiles = [
+        {"profile_index": i, "fields": profiles_raw[i]} for i in sorted(profiles_raw)
+    ]
 
     # #1739 (awood-ops) — resolve by FRESHEST capture, not alias order: a car can
     # ship charging_state under disagreeing aliases from different captures (a
@@ -3943,6 +4810,14 @@ def map_dataset_to_vehicle_data(
     # OFF/HEATING format the other channels use, and derive climatisation_active
     # the way the brand parsers do. Fill-if-empty (a brand-native read wins).
     _cs = first("climatisation_state")
+    _climate_conflict = (contested or {}).get("climatisation_state")
+    if not _cs and _climate_conflict:
+        ordered = sorted(_climate_conflict)
+        d.contested_fields["climatisation_state"] = ordered
+        if d.climatisation_state is None:
+            d.ambiguous_fields["climatisation_state"] = (
+                f"{len(ordered)} candidates disagree: {' vs '.join(ordered)}"
+            )
     if isinstance(_cs, str) and _cs.strip() and d.climatisation_state is None:
         _csv = _cs.strip().upper().replace("CLIMATISATION_STATE_", "")
         if _csv and _csv != "INVALID":
@@ -4267,10 +5142,16 @@ def map_dataset_to_vehicle_data(
         _t_uuid = first("25ed3407-82de-353e-9f3e-f37952731932")  # trunk.open
         if _t_uuid is not None and "trunk" not in _distrusted:
             d.trunk_open = str(_t_uuid).strip().lower() in ("true", "1")
-    if d.hood_open is None:
-        _h_uuid = first("8540dd41-556c-3e41-aea9-3e28f8d80a2a")  # enginehood.open
-        if _h_uuid is not None and "enginehood" not in _distrusted:
-            d.hood_open = str(_h_uuid).strip().lower() in ("true", "1")
+    # #2341 — the walker aliases generic "open" to the UUID but preserves
+    # an explicitly qualified name. Both are known spellings of the hood field.
+    _hood_uuid = first("8540dd41-556c-3e41-aea9-3e28f8d80a2a")
+    _hood_dotted = first("enginehood.open")
+    if d.hood_open is None and "enginehood" not in _distrusted:
+        for _hood_value in (_hood_uuid, _hood_dotted):
+            _hood_bool = str(_hood_value).strip().lower()
+            if _hood_bool in ("true", "1", "false", "0"):
+                d.hood_open = _hood_bool in ("true", "1")
+                break
     if d.sunroof_open is None:
         _sr_uuid = first(
             "3d219e22-1311-3112-a9cc-f8db86a69a9f",  # sunrooffront.open
@@ -4338,7 +5219,11 @@ def map_dataset_to_vehicle_data(
         if raw is None:
             return None
         tok = str(raw).strip().upper()
-        if tok == true_token:
+        # The historical export reports a locked door as LOCKED_SAFE (the
+        # dead-locked state), not the plain LOCKED the live dialect uses. Both
+        # mean "locked"; treating the safe variant as unknown left doors_locked
+        # unset on a historical-only import (live EUDA supplies it separately).
+        if tok == true_token or (true_token == "LOCKED" and tok == "LOCKED_SAFE"):
             return True
         if tok == false_token:
             return False
@@ -4651,15 +5536,20 @@ def map_dataset_to_vehicle_data(
 
     # physical_value is reported in 0.1-kWh units (100 Wh), so divide by 10 to
     # get kWh — e.g. raw 756 → 75.6 kWh, 461 → 46.1 kWh (#534, ID.4 2024).
-    _cur_kwh = _to_float(first(
+    _cur_names = (
         "energy_contents.current_energy_content.physical_value",
         "current_energy_content.physical_value",
-    ))
+    )
+    _cur_raw, _cur_src = first_src(*_cur_names)
+    _cur_kwh = _to_float(_cur_raw)
     if _value_type_ok(
         "energy_contents.current_energy_content.value_type",
         "current_energy_content.value_type",
     ) and _cur_kwh is not None:
         d.battery_available_kwh = _cur_kwh / 10.0
+        # #2096 — only after the value_type gate accepted the value, and only
+        # an own time (see _OWN_STAMP_ONLY_TARGETS).
+        _record("battery_available_kwh", _cur_src, _cur_names)
     _max_kwh = _to_float(first(
         "energy_contents.maximal_energy_content.physical_value",
         "maximal_energy_content.physical_value",
@@ -5781,7 +6671,10 @@ def map_dataset_to_vehicle_data(
     # newly-observed EU-Data-Act driving-telemetry fields. Types inferred from
     # the Scout samples; we do NOT invent enum values or units beyond speed's
     # documented km/h. All surface disabled-by-default.
-    _speed = _to_float(first("speed"))
+    # #2706 (@Ozoneor, VW e-up!) — the 2026-12 flat export spells instantaneous
+    # road speed ``current_speed`` (km/h, reporter-confirmed), prefixed
+    # ``eu_data_act.`` on that dialect. Same datum as ``speed``.
+    _speed = _to_float(first("speed", "current_speed", "eu_data_act.current_speed"))
     if _speed is not None:
         d.current_speed_kmh = _speed
     _ign = first("ignition")
@@ -6126,6 +7019,36 @@ def map_dataset_to_vehicle_data(
         d.electric_range_km = None
         dist_src.pop("electric_range_km", None)
 
+    # #1970 restfall — symmetric to the electric guard above, extended to the
+    # combined != combustion shape (re-grounding follow-up). A
+    # combustion-PRIMARY PHEV (engine_type names a combustion token, or a secondary
+    # range + fuel imply one) that ships the combined UUID as its primary lands that
+    # figure on combustion_range_km the same way an electric-primary PHEV lands it on
+    # electric_range_km. Clear it whenever the car shows electric evidence AND the
+    # combined figure is not the real combustion range:
+    #   * electric_range_km is None  -> a lone combined phantom (the original case), or
+    #   * electric_range_km is set but != combustion_range_km -> the combined SUM sits
+    #     in the combustion slot while a real secondary fills electric (e.g. combined
+    #     600, secondary 50) — a phantom too, so clear it.
+    # KEEP only when combustion_range_km == electric_range_km: that is the fuel-reserve
+    # carrier (test_1970_cached_combined_range_heal) where combustion reads 0, so the
+    # combined value equals the electric one and the secondary leaf fills electric —
+    # there the combined figure is the carrier the cache heal relies on, not a lone
+    # phantom. range_km already carries the combined figure either way. A pure-
+    # combustion car has no electric evidence, so it is never touched.
+    if (
+        _electric_evidence
+        and d.combustion_range_km is not None
+        and dist_src.get("combustion_range_km")
+        == "153e8c40-4c6c-3c17-a11b-0ecc35d55b81"
+        and (
+            d.electric_range_km is None
+            or d.electric_range_km != d.combustion_range_km
+        )
+    ):
+        d.combustion_range_km = None
+        dist_src.pop("combustion_range_km", None)
+
     # #1970 — name the leaf the electric range came from. ``_record`` only runs
     # for reads with ``record_as``, and this attribute is assigned from four
     # chains (primary, secondary, headline, export) through ``dist_src``. The
@@ -6315,6 +7238,174 @@ def map_dataset_to_vehicle_data(
     elif has_e:
         d.is_electric = True
 
+    # 2026-12-15 — the continuous export switched doors/windows/plug/service/
+    # cruising_ranges to ``dataset.[n].field`` and added notifications / speed
+    # datasets. Run the fill-if-empty fallback before the Scout snapshot so every
+    # consumed leaf is marked used and stops re-reporting.
+    _map_2026_12_array_dialect(d)
+
+    # v5.15.0 (#2613) — the flat ``eu_data_act.*`` leaves (no ``.[n]`` index)
+    # the continuous export still ships on 5.13.x, which flooded the Vehicle
+    # Data Scout (the #2583-#2694 wave). Handled here, right before the Scout
+    # snapshot, so every leaf is marked ``used`` and stops re-filing. Families
+    # per the #2613 hub:
+    #   1. Trip computer ``cycle_data_*`` — the cyclic ("since refuelling")
+    #      memory whose distance (``cycle_data_mileage``) is already mapped
+    #      above; its siblings map onto the ``cyclic_trip_*`` family with the
+    #      SAME scalings as the short_term/long_term reads.
+    #      Terminal/ignition status (``clampstate`` observed ``clamp_S_off``;
+    #      per-terminal ``clamp_15``/``clamp_s`` state) as raw diagnostics.
+    #      ``parking_time`` (an ISO timestamp) is consumed only — its exact
+    #      meaning is unconfirmed and a parking_started_at sensor already exists.
+    #   3. Driver identity/presence — pure identifiers, consumed (never entities).
+    # Both bare and ``eu_data_act.``-prefixed spellings are passed (cars send one
+    # or the other, the #1444 lesson). Position (family 2) and raw CAN names
+    # (family 4) are deliberately NOT touched: position stays redacted-but-
+    # surfaced for #2661, opaque CAN leaves stay in discovery.
+
+    def _euda(*names: str) -> str | None:
+        return first(*[n for raw in names for n in (raw, f"eu_data_act.{raw}")])
+
+    # Family 1 — cyclic trip computer (siblings of cycle_data_mileage above).
+    _cy_spd = _to_float(_euda("cycle_data_average_speed"))
+    if _cy_spd is not None and _cy_spd >= 0 and d.cyclic_trip_avg_speed_kmh is None:
+        d.cyclic_trip_avg_speed_kmh = _cy_spd
+    _cy_tt = _to_int(_euda("cycle_data_travel_time"))
+    if _cy_tt is not None and _cy_tt >= 0 and d.cyclic_trip_duration_min is None:
+        d.cyclic_trip_duration_min = _cy_tt
+    _cy_sm = _to_int(_euda("cycle_data_start_mileage"))
+    if _cy_sm is not None and _cy_sm >= 0 and d.cyclic_trip_start_mileage_km is None:
+        d.cyclic_trip_start_mileage_km = _cy_sm
+    _cy_fuel = _to_float(_euda("cycle_data_average_fuel_consumption"))
+    if _cy_fuel is not None and _cy_fuel >= 0 and d.cyclic_trip_avg_fuel_consumption_l_100km is None:
+        d.cyclic_trip_avg_fuel_consumption_l_100km = _cy_fuel / 10
+    _cy_el = _to_float(_euda("cycle_data_average_electr_engine_consumption"))
+    if _cy_el is not None and _cy_el >= 0 and d.cyclic_trip_avg_electric_consumption_kwh_100km is None:
+        d.cyclic_trip_avg_electric_consumption_kwh_100km = _cy_el / 10
+    _cy_aux = _to_float(_euda("cycle_data_average_aux_consumer_consumption"))
+    if _cy_aux is not None and _cy_aux >= 0 and d.cyclic_trip_avg_aux_consumption_kwh_100km is None:
+        d.cyclic_trip_avg_aux_consumption_kwh_100km = _cy_aux / 10
+    _cy_gas = _to_float(_euda("cycle_data_average_gas_consumption"))
+    if _cy_gas is not None and _cy_gas >= 0 and d.cyclic_trip_avg_gas_consumption_kg_100km is None:
+        d.cyclic_trip_avg_gas_consumption_kg_100km = _cy_gas / 10
+    _cy_rec = _to_float(_euda("cycle_data_average_recuperation"))
+    if _cy_rec is not None and _cy_rec >= 0 and d.cyclic_trip_avg_recuperation_kwh_100km is None:
+        d.cyclic_trip_avg_recuperation_kwh_100km = _cy_rec / 10
+    _cy_rg = _to_float(_euda("cycle_data_range_gain_distance"))
+    if _cy_rg is not None and _cy_rg >= 0 and d.cyclic_trip_range_gain_km is None:
+        d.cyclic_trip_range_gain_km = _cy_rg * 0.1
+    _cy_ze = _to_float(_euda("cycle_data_zero_emission_distance"))
+    if _cy_ze is not None and _cy_ze >= 0 and d.cyclic_trip_zero_emission_km is None:
+        d.cyclic_trip_zero_emission_km = _cy_ze * 0.1
+
+    # short_term average speed fills the existing last-trip speed (the repo
+    # already treats short_term_data as the last trip: mileage/time above).
+    _st_spd = _to_float(_euda("short_term_data_average_speed"))
+    if _st_spd is not None and _st_spd >= 0 and d.last_trip_avg_speed_kmh is None:
+        d.last_trip_avg_speed_kmh = _st_spd
+
+    # Terminal/ignition status (raw diagnostic strings) + parking-start stamp.
+    _clamp = _euda("clampstate")
+    if _clamp is not None and d.terminal_state is None:
+        d.terminal_state = str(_clamp)
+    _c15 = _euda("clamp_15.state")
+    if _c15 is not None and d.terminal_15_state is None:
+        d.terminal_15_state = str(_c15)
+    _cs = _euda("clamp_s.state", "clamp_s.clamp_s.state")
+    if _cs is not None and d.terminal_s_state is None:
+        d.terminal_s_state = str(_cs)
+    # #2742 (@Garyabarker1981-design, ID.7) / #2706 (@Ozoneor, VW e-up!) — the
+    # continuous export also carries the live vehicle position in two undocumented
+    # shapes the bracketed-``persLocation`` parser above does not read: a STRUCTURED
+    # form (``location.latitude.value`` + ``location.longitude.value``, each with a
+    # ``.state`` of ``"VALID"`` and a top-level ``location_valid`` flag — ID.7) and
+    # a FLAT form (``latitude`` / ``longitude`` leaves — e-up!). Wire both into the
+    # SAME latitude/longitude the device_tracker already reads, FILL-IF-EMPTY so
+    # ``persLocation`` and the brand-native / vw.de channels keep winning. The
+    # guards are the persLocation ones (float, in-range, not 0/0, via
+    # ``_coord_pair``, which also scales the integer microdegrees an ID.7 sends);
+    # a value in any other scale is dropped rather than placed. The
+    # structured form is additionally gated on its own validity flag. Redaction is
+    # inherited — these feed d.latitude/d.longitude, which diagnostics already
+    # redact for the persLocation pin (the key-name ``_GPS_KEYS`` scrub), so
+    # surfacing the pin adds no new path for a coordinate to leave un-redacted.
+    # Fill only when there is NO position at all (both axes empty), never
+    # overwriting a persLocation / brand-native fix or a half-set one.
+    if d.latitude is None and d.longitude is None:
+        _loc_valid = str(_euda("location_valid") or "").strip().lower()
+        _lat_state = str(_euda("location.latitude.state") or "").strip().upper()
+        _lon_state = str(_euda("location.longitude.state") or "").strip().upper()
+        # An explicit "invalid" from ANY signal vetoes the pin and the heading:
+        # the reporter (#2742) asked for location_valid to ignore bad readings, and
+        # an INVALID axis state is the portal saying the fix is unusable. A veto
+        # overrides a positive signal elsewhere, and applies to the flat form too,
+        # so a car that flags its position bad never gets pinned from either shape.
+        _pos_invalid = (
+            _loc_valid in ("false", "0", "invalid")
+            or _lat_state == "INVALID"
+            or _lon_state == "INVALID"
+        )
+        _struct_valid = (
+            _loc_valid in ("true", "1", "valid")
+            or (_lat_state == "VALID" and _lon_state == "VALID")
+        ) and not _pos_invalid
+        _s_lat, _s_lon = _coord_pair(
+            _euda("location.latitude.value"), _euda("location.longitude.value")
+        )
+        _f_lat, _f_lon = _coord_pair(_euda("latitude"), _euda("longitude"))
+        _chosen: tuple[float, float, str] | None = None
+        if _struct_valid and _s_lat is not None and _s_lon is not None:
+            _chosen = (_s_lat, _s_lon, "location.latitude.value")
+        elif not _pos_invalid and _f_lat is not None and _f_lon is not None:
+            # The flat form (e-up!, #2706) carries no validity flag and relies on
+            # the range/0-0 guard, like persLocation — but an explicit negative
+            # signal, if the car sent one, still vetoes it.
+            _chosen = (_f_lat, _f_lon, "latitude")
+        if _chosen is not None:
+            d.latitude, d.longitude, _stamp_leaf = _chosen
+            # Pair the pin with ITS OWN capture time, like the persLocation writer.
+            if field_ts:
+                for _cand in (_stamp_leaf, f"eu_data_act.{_stamp_leaf}"):
+                    if _cand in field_ts:
+                        _iso = _epoch_or_iso(str(field_ts[_cand]))
+                        if _iso:
+                            d.position_captured_at = _iso
+                        break
+        if d.heading is None and not _pos_invalid:
+            _heading_deg = _to_int(_euda("location.heading.value", "direction"))
+            if _heading_deg is not None and 0 <= _heading_deg <= 360:
+                d.heading = _heading_deg % 360
+    # Consume the remaining family-1 twins (redundant / unit-undocumented), the
+    # parking-start timestamp (uncertain semantics; a parking_started_at sensor
+    # already exists and is fed elsewhere), and the family-3 identity leaves so
+    # they leave the Scout. Read-and-discard. The position leaves are consumed here
+    # too — whether or not the block above placed a pin (e.g. persLocation already
+    # had) — so a car that ships them never re-files them to the Scout.
+    # ``setting_zone_enabled_*_second_`` are second-row climate-zone flags distinct
+    # from the mapped ``setting_zone_enabled_rear_{left,right}`` — consumed,
+    # semantics unconfirmed.
+    _euda(
+        "clamp_15.value", "clamp_s.value", "clamp_s.is_set",
+        "parking_time",
+        "actuation",
+        "drivers_presence", "number_offline_users", "phone_number_list_hash",
+        "profile_state_report.active_profile",
+        "latitude", "longitude", "altitude", "direction", "precision",
+        "location.latitude.value", "location.longitude.value",
+        "location.latitude.state", "location.longitude.state",
+        "location.altitude.value", "location.altitude.state",
+        "location.heading.value", "location.heading.state",
+        "location_valid",
+        "setting_zone_enabled_rear_left_second_",
+        "setting_zone_enabled_rear_right_second",
+    )
+    # vehicle_user_lists.[n].{user_id,profile_hash} — indexed identifiers; any
+    # index, either spelling.
+    for _k in list(fields):
+        _bare = _k[len("eu_data_act."):] if _k.startswith("eu_data_act.") else _k
+        if _bare.startswith("vehicle_user_lists"):
+            used.add(_k)
+
     # a12 — surface the long tail: portal fields we did NOT consume this poll.
     # Debug-only, zero behaviour change. Feeds the Vehicle Data Scout and tells
     # us exactly which dictionary entries to add next, from REAL payloads —
@@ -6452,6 +7543,12 @@ class EUDataActConnector:
         self._client_id = cfg["client_id"]
         self._scope = cfg["scope"]
         self._state = f"{country}__{language}__{cfg['state_brand']}"
+        # #465 — the brand ENUM for the portal brand-login servlet's ``brand=``
+        # param, and the locale for its Referer. Stored so _portal_authorize_url
+        # can ask the servlet which IdP this brand uses (old vs migrated).
+        self._state_brand = cfg["state_brand"]
+        self._country = country
+        self._language = language
         self.logged_in = False
         # v2.12.2 — last per-poll data outcome, read by the coordinator to
         # raise/clear the "no vehicle data" repair issue:
@@ -6610,6 +7707,68 @@ class EUDataActConnector:
         self._bearer = token
         self.logged_in = True
         self.last_login_interaction = ""
+
+    async def _portal_authorize_url(self, headers: dict[str, str]) -> str | None:
+        """Ask the portal's brand-login servlet for this brand's authorize URL.
+
+        Mirrors the portal login button (#465): GET
+        ``/services/redirect/authentication?brand=<ENUM>&method=login`` with
+        redirects OFF and read the 302 ``Location``. That response sets the
+        ``login_nonce`` (migrated brands) + ``affinity`` cookies in the jar, and
+        the Location names the per-brand authorize URL on the right identity
+        host — new (group.identity) for Audi/Škoda/Bentley, old for the rest.
+        Returns the validated authorize URL, or None when the servlet does not
+        answer with a usable one (transient failure, non-redirect, or an
+        off-host Location); the caller then falls back to the self-built URL.
+        Only the status/exception is logged — never the URL, nonce or cookies.
+        """
+        query = urlencode({"brand": self._state_brand, "method": "login"})
+        referer = f"{_PORTAL_BASE}/{self._country}/{self._language}/login.html"
+        try:
+            async with self._session.get(
+                f"{_PORTAL_BASE}{_AUTH_START_PATH}?{query}",
+                headers={**headers, "Referer": referer},
+                allow_redirects=False,
+                timeout=ClientTimeout(total=_TIMEOUT_S),
+            ) as resp:
+                status = resp.status
+                location = resp.headers.get("Location", "")
+        except (TimeoutError, ClientConnectionError) as err:
+            # Transient portal/network trouble starting the flow — not an auth
+            # problem. For a MIGRATED brand (#465 crosscheck) the self-built
+            # fallback cannot set login_nonce, so swallowing this would turn a
+            # transient blip into a permanent-looking auth/interaction error;
+            # raise it as the transient it is so the coordinator retries. For a
+            # non-migrated brand the self-built URL still works — fall back.
+            if self._brand_label in _MIGRATED_BRANDS:
+                _LOGGER.debug(
+                    "EU Data Act portal: brand-login servlet request failed (%s) "
+                    "for migrated brand %s; treating as a transient outage",
+                    type(err).__name__, self._brand_label,
+                )
+                raise UpstreamUnavailableError(
+                    504, brand=self._brand_label
+                ) from err
+            _LOGGER.debug(
+                "EU Data Act portal: brand-login servlet request failed (%s); "
+                "falling back to the self-built authorize URL",
+                type(err).__name__,
+            )
+            return None
+        if status not in _REDIRECT_STATUSES or not location:
+            _LOGGER.debug(
+                "EU Data Act portal: brand-login servlet did not redirect "
+                "(HTTP %s); falling back to the self-built authorize URL",
+                status,
+            )
+            return None
+        authorize_url = _authorize_url_from_redirect(location)
+        if authorize_url is None:
+            _LOGGER.debug(
+                "EU Data Act portal: brand-login servlet redirect was not a "
+                "usable authorize URL; falling back to the self-built one"
+            )
+        return authorize_url
 
     async def _follow_login_redirects(
         self,
@@ -7150,6 +8309,15 @@ class EUDataActConnector:
         # this is not an acceptable T&C form and a POST would just 400.
         names = {n for n, _ in pairs}
         if not ({"_csrf", "hmac", "relayState"} & names):
+            # #2399 — a client-rendered T&C page (``useClientRendering: true``)
+            # ships no <form>/<input>, so there is nothing to scrape. Rebuild
+            # the body the page's own script would submit, from the
+            # templateModel + page csrf, and accept it the same way.
+            rebuilt, rebuilt_action = _terms_fields_from_model(terms_html)
+            if rebuilt:
+                pairs, action = rebuilt, rebuilt_action
+                names = {n for n, _ in pairs}
+        if not ({"_csrf", "hmac", "relayState"} & names):
             _LOGGER.debug(
                 "EU Data Act portal: T&C page at %s carried no form fields — "
                 "cannot auto-accept, leaving to classifier",
@@ -7286,19 +8454,45 @@ class EUDataActConnector:
 
         headers = {"User-Agent": _USER_AGENT}
 
-        # 1. Start OIDC directly at the IDP (portal's own servlet 500s for
-        #    non-browser clients). response_type=code; portal does the
-        #    confidential exchange itself.
-        authorize_params = {
-            "client_id": self._client_id,
-            "response_type": "code",
-            "scope": self._scope,
-            "state": self._state,
-            "redirect_uri": _PORTAL_REDIRECT_URI,
-            "prompt": "login",
-        }
+        # 1. Start the login the way the portal's own login button does: ask its
+        #    brand-login servlet for the authorize URL (#465). Since the 2026-12
+        #    "IDK 2.0" migration the servlet routes each brand to the right IdP —
+        #    migrated brands (Audi/Škoda/Bentley) to group.identity.vwgroup.io
+        #    with a ``nonce`` bound to a ``login_nonce`` cookie the portal
+        #    callback checks, the rest to the classic identity.vwgroup.io. The
+        #    servlet serves EVERY brand (measured: VW gets the old-host authorize,
+        #    Audi the new), so this one entry is migration-proof. Self-building
+        #    the authorize URL (the pre-migration path) skips the login_nonce
+        #    cookie, so the migrated callback then refuses the code — kept below
+        #    ONLY as a fallback for when the servlet does not answer.
+        authorize_url = await self._portal_authorize_url(headers)
+        authorize_params: dict[str, str] | None = None
+        if authorize_url is None:
+            # No usable servlet answer. Fall back to the self-built classic
+            # authorize: it works for the non-migrated brands; for a migrated
+            # brand it cannot set login_nonce, so the chain lands without a
+            # session and the classifier below raises the non-credential
+            # PortalInteractionRequiredError — never "wrong password".
+            _LOGGER.warning(
+                "EU Data Act portal: brand-login servlet returned no authorize "
+                "URL; falling back to the self-built identity URL"
+            )
+            authorize_url = _AUTHORIZE_URL
+            authorize_params = {
+                "client_id": self._client_id,
+                "response_type": "code",
+                "scope": self._scope,
+                "state": self._state,
+                "redirect_uri": _PORTAL_REDIRECT_URI,
+                "prompt": "login",
+            }
+        # The authorize chain does NOT reach the portal callback, so aiohttp may
+        # follow it with the library redirect follower, same as before the servlet
+        # entry; the six credential/callback-reaching hops still use the manual
+        # _follow_login_redirects. (Keep the kwarg below a literal: the source
+        # guard in test_1740 counts exactly two library-follow hops.)
         async with self._session.get(
-            _AUTHORIZE_URL, params=authorize_params, headers=headers,
+            authorize_url, params=authorize_params, headers=headers,
             allow_redirects=True, timeout=ClientTimeout(total=_TIMEOUT_S),
         ) as resp:
             signin_url = str(resp.url)
@@ -7333,24 +8527,37 @@ class EUDataActConnector:
                 "field %r); posting both credentials in one step",
                 identifier_key,
             )
+            single_action = _resolve_action(signin_url, action)
+            _require_idp_post_host(single_action)
             landing, landing_html, status = await self._follow_login_redirects(
                 "POST",
-                _resolve_action(signin_url, action),
+                single_action,
                 data=fields,
                 headers={**headers, "Referer": signin_url},
             )
         elif "hmac" not in fields:
-            # Neither shape. Keep failing loudly and keep printing the field
-            # names: that list is what let the reporters on #1947 identify the
-            # new page from the outside before anyone had read the code.
-            raise AuthenticationError(
-                "EU Data Act portal: could not parse the sign-in form "
-                f"(fields: {sorted(fields)})"
+            # Neither shape: the FIRST sign-in page is neither the two-step nor
+            # the single-page form. The portal/IDP sign-in form changed (EU Data
+            # Act 2.0.0, planned 2026-12-14, is a known trigger). No credential
+            # has been sent yet, so this is NEVER a wrong password: raise the
+            # non-credential PortalInteractionRequiredError so the UI says the
+            # portal sign-in changed, not "check your password". Keep printing
+            # the field names: that list is what let the reporters on #1947
+            # identify the new page from the outside before anyone read the code.
+            raise PortalInteractionRequiredError(
+                "EU Data Act portal: the sign-in form was not recognised — the "
+                f"portal sign-in flow may have changed (fields: {sorted(fields)})"
             )
         else:
             # 2a. POST email (identifier step).
             fields["email"] = email
             identifier_action = _resolve_action(signin_url, action)
+            # #465 crosscheck — the e-mail is a credential-class value, so guard
+            # its POST host exactly as the password step (below) and the single-
+            # page form (above) do. This is a direct session.post, so without
+            # this it is the one credential POST with NEITHER _require_idp_post_host
+            # NOR the per-hop _is_login_host of _follow_login_redirects.
+            _require_idp_post_host(identifier_action)
             async with self._session.post(
                 identifier_action, data=fields,
                 headers={**headers, "Referer": signin_url},
@@ -7368,9 +8575,19 @@ class EUDataActConnector:
             fields2, action2 = _login_fields(authenticate_html)
             if "hmac" not in fields2:
                 err = _login_error(authenticate_html)
-                raise AuthenticationError(
-                    err or "EU Data Act portal: no password form returned "
-                    "(check email address or the login flow changed)"
+                if err:
+                    # The IDP reported something machine-readable (typically a
+                    # credential problem): keep the credential catch-all.
+                    raise AuthenticationError(err)
+                # No password form and no reported error: the identifier step
+                # came back as a page we do not recognise. A wrong e-mail does
+                # not land here (it re-renders the identifier step WITH its
+                # token, or lands with password_invalid after the password POST);
+                # this is a changed/stuck sign-in flow (EU Data Act 2.0.0, planned
+                # 2026-12-14). Raise the non-credential error, not "check password".
+                raise PortalInteractionRequiredError(
+                    "EU Data Act portal: the identifier step did not return a "
+                    "password form (the portal sign-in flow may have changed)"
                 )
             fields2["email"] = email
             fields2["password"] = password
@@ -7379,6 +8596,7 @@ class EUDataActConnector:
             # param and the IDP rejects it with HTTP 400. _resolve_action
             # strips the query AND guards the doubled-/login/login/ trap.
             authenticate_action = _resolve_action(authenticate_url, action2)
+            _require_idp_post_host(authenticate_action)
             landing, landing_html, status = await self._follow_login_redirects(
                 "POST",
                 authenticate_action,

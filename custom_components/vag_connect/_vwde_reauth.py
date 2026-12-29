@@ -44,6 +44,9 @@ class VwDeReauthMixin:
         self._ovw_connector: Any = None
         self._ovw_cookies: list[dict[str, Any]] = []
         self._ovw_username: str = ""
+        # #2684 — a failed OTP step carries its reason to the credential step it
+        # routes back to, since its one-shot session is already closed.
+        self._ovw_otp_error: str | None = None
 
     async def _ovw_persist(self) -> None:
         """Write the captured cookies onto the entry and reload it.
@@ -206,6 +209,14 @@ class VwDeReauthMixin:
             _LOGGER.debug("Website authproxy OTP step rejected the code")
             raise ValueError("invalid_otp") from err
         except Exception as err:  # noqa: BLE001
+            # Type only: some auth exceptions (H2TooManyRedirects) raise from
+            # their own __str__ when it touches a missing ``status`` attribute.
+            # Logging str(err) here turned a redirect loop into an
+            # "Unknown error" and hid the real exception class.
+            _LOGGER.error(
+                "Website authproxy OTP unexpected error: %s",
+                type(err).__name__,
+            )
             raise ValueError("cannot_connect") from err
         finally:
             await self._ovw_close_session()

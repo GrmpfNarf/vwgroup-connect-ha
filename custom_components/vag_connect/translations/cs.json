@@ -67,7 +67,8 @@
           "password": "Heslo",
           "spin": "S-PIN",
           "country": "Region (pouze Volkswagen USA/Kanada)",
-          "scan_interval": "Interval aktualizace"
+          "scan_interval": "Interval aktualizace",
+          "enable_mbb_commands": "Zapnout trvalé obousměrné příkazy (MBB) — Car-Net Volkswagen / starší Audi"
         }
       },
       "mfa": {
@@ -211,6 +212,17 @@
           "reauth_auth0": "Přihlásit se přes prohlížeč (doporučeno)",
           "reauth_credentials": "Zadat e-mail + heslo (pouze portál EU Data Act)"
         }
+      },
+      "audi_headless": {
+        "title": "Přihlášení pomocí účtu {brand}",
+        "description": "Zadejte e-mail a heslo svého účtu {brand}. Přihlášení proběhne přímo — není třeba otevírat okno prohlížeče ani nikam vkládat adresu. Pokud {brand} zobrazí captcha nebo další bezpečnostní krok, budete automaticky přesměrováni na přihlášení v prohlížeči. Heslo se použije jen pro toto přihlášení a neukládá se.",
+        "data": {
+          "username": "E-mailová adresa",
+          "password": "Heslo"
+        },
+        "data_description": {
+          "username": "E-mailová adresa vašeho účtu {brand}."
+        }
       }
     },
     "error": {
@@ -279,6 +291,7 @@
           "battery_nominal_kwh": "Jmenovitá kapacita baterie (kWh, pro State of Health)",
           "fuel_tank_capacity": "Objem nádrže (litry, pro % paliva)",
           "stale_threshold_hours": "Data zastarala po (hodinách)",
+          "confirm_timeout_s": "Časový limit potvrzení příkazu (sekundy)",
           "enable_reverse_geocoding": "Reverzní geokódování (adresa parkování)",
           "read_only_mode": "Režim jen pro čtení",
           "companion_wake_sleep": "Companion: probudit displej k dotazu, poté uspat",
@@ -302,6 +315,8 @@
           "abrp_api_key": "api_key ABRP (vývojářský klíč)",
           "abrp_user_token": "Token ABRP (pro vozidlo)",
           "keep_raw_datasets": "Uchovávat surová data EU Data Act (diagnostika)",
+          "cache_render_images": "Ukládat kopie obrázků vozidla pro karty dashboardu (/local/vehicles)",
+          "show_maintainer_notices": "Zobrazovat oznámení projektu",
           "auto_utility_meters": "Automaticky vytvářet měsíční měřidla (nabitá energie, kilometry)",
           "test_cohort": "Pomozte vylepšit VW Group Connect (dobrovolná testovací skupina)",
           "vwde_cred_relogin": "Volkswagen.de: při vypršení webové relace se znovu přihlásit uloženým heslem",
@@ -310,10 +325,13 @@
           "skoda_official_api_key": "Oficiální klíč API Škoda — přidá oficiální API výrobce jako živý zdroj dat (a zálohu)",
           "clear_skoda_official_key": "Vymazat uložený oficiální klíč API Škoda (nový se vytvoří automaticky, pokud to vaše přihlášení podporuje)",
           "skoda_official_mode": "Režim zdroje oficiálního API Škoda",
-          "switch_vwde_only": "Přepnout tento záznam jen na Volkswagen.de (nevratné, jen čtení)"
+          "switch_vwde_only": "Přepnout tento záznam jen na Volkswagen.de (nevratné, jen čtení)",
+          "spritmonitor_setup": "Nastavit deník nabíjení na Spritmonitor.de",
+          "companion_pair": "Spárovat doprovodný telefon s doplňkem"
         },
         "data_description": {
           "stale_threshold_hours": "Jak staré smí být vlastní časové razítko záznamu vozidla, než se zapne \"Data zastarala\" a stav portálu \"Zastaralé\". Výchozí hodnota je 24 hodin, rozsah 1 až 168. Nikdy méně než 8 intervalů aktualizace. Oprava pro zastaralá data si ponechává vlastní spodní mez 72 hodin, nižší hodnota ji tedy nespustí dříve.",
+          "confirm_timeout_s": "Jak dlouho se čeká na potvrzení příkazu k zamčení, odemčení, klimatizaci nebo nabíjení vozidlem, než je příkaz nahlášen jako nepotvrzený. Výchozí hodnota 30 sekund, rozsah 15 až 300. Příkaz se stále vrací ihned, jakmile jej vozidlo potvrdí nebo odmítne, a nikdy se neodešle znovu. Vyšší hodnota pouze prodlužuje čekání u vozidla, které se probouzí pomalu.",
           "scan_interval": "Jak často se stahují data (minuty). Minimum: 3.",
           "spin": "S-PIN pro zamykání dveří.",
           "enable_reverse_geocoding": "Odesílá GPS parkování do OpenStreetMap Nominatim pro získání ulice/města. Výchozí: vypnuto (soukromí).",
@@ -330,10 +348,13 @@
           "abrp_api_key": "Vývojářský/partnerský klíč, který si zaregistrujete u iternio (žádný nedodáváme). Identifikuje integraci. Nikdy se neloguje.",
           "abrp_user_token": "Token 'Generic' z aplikace ABRP: Nastavení -> vaše auto -> Live Data. Nikdy se neloguje.",
           "keep_raw_datasets": "Užitečné pouze na kanálu portálu EU Data Act. Po zapnutí se posledních několik surových ZIP souborů s daty, které portál dodá, uchová na disku (v .storage, na vozidlo a s limitem velikosti), aby bylo možné chybnou nebo chybějící hodnotu reprodukovat z přesně těch bajtů, které vůz odeslal. Tyto soubory obsahují vaši GPS polohu, VIN a telemetrii, proto je funkce ve výchozím nastavení vypnutá – zapněte ji jen při řešení potíží.",
+          "cache_render_images": "Ve výchozím nastavení vypnuto. Po zapnutí se kopie obrázků vozidla ukládají do složky www/vehicles ve vašem Home Assistantu, aby je vaše vlastní karty dashboardu mohly zobrazit na adrese /local/vehicles/. Home Assistant tuto složku poskytuje bez přihlášení, takže tyto soubory může otevřít kdokoli, kdo se k vašemu Home Assistantu dostane. Entity s obrázky vozidla kopie nepotřebují a fungují v obou případech. Po vypnutí se nic neukládá a kopie, které tato integrace uložila dříve, se odstraní. Změna se projeví po opětovném načtení integrace nebo restartu Home Assistantu.",
+          "show_maintainer_notices": "Zobrazuje oznámení projektu jako opravy, například když aktualizace odstraní potíže s přihlašováním. Podepsaný seznam stahuje integrace z repozitáře projektu na GitHubu přibližně dvakrát denně, dále po spuštění Home Assistantu a když toto nastavení zapnete, změníte u záznamu značku vozidla nebo záznam přidáte, odeberete, povolíte či zakážete. Integrace přitom neodesílá žádná data; GitHub vidí vaši IP adresu a čas. Když to vypnete u kteréhokoli záznamu, vypne se to pro všechny záznamy.",
           "auto_utility_meters": "Ve výchozím nastavení vypnuto. Když je zapnuto, integrace vytvoří pomocníky Home Assistant utility_meter, kteří sčítají nabitou energii a ujeté kilometry za kalendářní měsíc, jednoho na vozidlo. Přepínač se objeví pouze tehdy, když už existuje odpovídající zdrojový senzor. Jsou to trvalí pomocníci: opětovným vypnutím se přestanou vytvářet noví, ale již vytvoření zůstanou – ty odstraňte v Nastavení → Zařízení a služby → Pomocníci.",
           "test_cohort": "Ve výchozím nastavení vypnuto. Když tuto možnost zapnete, integrace bude moci na vašem voze zkoušet experimentální čtení dat — třeba právě probíhající pokus o získání polohy GPS u vozů Volkswagen v EU — a občas vám zobrazí upozornění (které lze zavřít) s prosbou o sdílení diagnostického souboru, aby se pro váš model mohla potvrdit nová funkce. 5.2.1+: nikdy to neobsahuje VIN, GPS, tokeny ani e-mail. Právě takto se odemykají nové funkce pro váš vůz i pro všechny, kdo jezdí stejným modelem — a kdykoli to zase můžete vypnout.",
           "vwde_cred_relogin": "Ve výchozím nastavení vypnuto. Týká se pouze čtecího kanálu Volkswagen.de. Když tiché obnovení relace selže, integrace se znovu přihlásí heslem, které jste již uložili, místo aby vás žádala o opětovné přidání kanálu. Kvůli tomu může Volkswagen poslat nejvýše jeden e-mailový kód každých 15 minut; pokud je kód vyžadován, nelze jej zadat automaticky a budete požádáni o opětovné přidání kanálu.",
-          "vweu_device_grant": "Pouze Volkswagen, BETA. Přidává obousměrné ovládání (zamknout/odemknout, klimatizace, nabíjení) a živé čtení dat z CARIAD po přihlášení pomocí vašeho Volkswagen ID. Volkswagen zde vydává pouze hodinový token, takže se vaše heslo uloží, aby jej integrace mohla automaticky obnovovat — odesílá se výhradně na přihlašovací server samotného Volkswagenu a nikdy se nezapisuje do logů ani diagnostiky. Pokud heslo raději ukládat nechcete, použijte místo toho kanály jen pro čtení. Zaškrtnutím této volby se otevře krok přihlášení."
+          "vweu_device_grant": "Pouze Volkswagen, BETA. Přidává obousměrné ovládání (zamknout/odemknout, klimatizace, nabíjení) a živé čtení dat z CARIAD po přihlášení pomocí vašeho Volkswagen ID. Volkswagen zde vydává pouze hodinový token, takže se vaše heslo uloží, aby jej integrace mohla automaticky obnovovat — odesílá se výhradně na přihlašovací server samotného Volkswagenu a nikdy se nezapisuje do logů ani diagnostiky. Pokud heslo raději ukládat nechcete, použijte místo toho kanály jen pro čtení. Zaškrtnutím této volby se otevře krok přihlášení.",
+          "spritmonitor_setup": "Zapíše každé dokončené nabíjení jako záznam v deníku vašeho vozidla na Spritmonitor.de. Nic se neodesílá, dokud v dalších krocích nevyberete pro auto vozidlo ve Spritmonitoru."
         }
       },
       "add_vwde": {
@@ -406,6 +427,33 @@
       "switch_vwde_only": {
         "title": "Přepnout jen na Volkswagen.de",
         "description": "Tento záznam bude číst pouze z volkswagen.de s uloženým přihlášením k volkswagen.de. Ostatní kanály, například portál EU Data Act, se vypnou. Záznam bude jen pro čtení: vzdálené příkazy už nebudou dostupné. Vozidla a entity zůstanou stejné.\n\nZde to nejde vrátit zpět. Chcete-li se vrátit, znovu přidejte kanál portálu nebo záznam nastavte znovu. Tuto změnu zde nelze vrátit: pro návrat k portálu EU Data Act jako hlavnímu kanálu je třeba záznam přidat znovu."
+      },
+      "spritmonitor": {
+        "title": "Deník nabíjení na Spritmonitor.de",
+        "description": "Zadejte API token ze Spritmonitor.de (Change password → API Access Tokens → Create new token). Ponechte prázdné, chcete-li odesílání ukončit pro všechna auta.\n\nOdesílá se za každé dokončené nabíjení: datum, stav tachometru, energie v kWh, stav nabití na konci, doba nabíjení a AC/DC. Žádná poloha a žádný VIN.",
+        "data": {
+          "spritmonitor_token": "API token"
+        }
+      },
+      "spritmonitor_vehicle": {
+        "title": "Deník nabíjení na Spritmonitor.de: vozidlo",
+        "description": "Vyberte auto a vozidlo ve Spritmonitoru, do kterého se zapisuje jeho nabíjení. Odesílání začne dalším nabíjením; dřívější se neodesílají. Pro další auto otevřete tento krok znovu.",
+        "data": {
+          "vehicle": "Auto",
+          "spritmonitor_send": "Odesílat nabíjení tohoto auta",
+          "spritmonitor_vehicle": "Vozidlo ve Spritmonitoru"
+        },
+        "data_description": {
+          "spritmonitor_vehicle": "Zobrazují se jen vozidla s elektrickou nádrží. Nastavte kapacitu baterie vozidla na Spritmonitor.de (Edit vehicle → Battery capacity), jinak se nabíjení uloží bez stavu nabití."
+        }
+      },
+      "companion_pair": {
+        "title": "Spárování doprovodného telefonu",
+        "description": "Zadejte šestimístný párovací kód z obrazovky bezdrátového ladění telefonu. Pokud doplněk vidí více než jeden telefon, zadejte také zobrazenou párovací adresu ve tvaru IP:port. Po odeslání sledujte průběh na senzoru stavu doplňku. Kód se použije jednou a nikdy se neukládá.",
+        "data": {
+          "pairing_code": "Párovací kód (šest číslic)",
+          "pairing_address": "Párovací adresa (IP:port, volitelné)"
+        }
       }
     },
     "error": {
@@ -430,7 +478,14 @@
       "portal_interaction_required": "Portál EU Data Act vyžaduje jednorázovou akci ve vašem prohlížeči nebo aplikaci značky (např. přijmout podmínky, potvrdit souhlas, dokončit onboarding/výběr regionu), než začne fungovat bezhlavý přístup. Toto NENÍ problém se špatným heslem — otevřete portál jednou v prohlížeči, dokončete výzvu a zkuste to znovu.",
       "too_many_requests": "Účet dočasně zablokován. Počkejte 15 minut.",
       "two_factor_required": "Vyžadováno dvoufázové ověření. Přihlaste se ručně v aplikaci.",
-      "upstream_unavailable": "Backend VW dočasně nedostupný. Toto je problém na straně serveru VW, NIKOLI chyba přihlášení. Počkejte 5–15 minut a zkuste to znovu. Integraci znovu NEKONFIGURUJTE."
+      "upstream_unavailable": "Backend VW dočasně nedostupný. Toto je problém na straně serveru VW, NIKOLI chyba přihlášení. Počkejte 5–15 minut a zkuste to znovu. Integraci znovu NEKONFIGURUJTE.",
+      "spritmonitor_token_refused": "Spritmonitor.de tento API token nepřijal.",
+      "spritmonitor_app_refused": "Spritmonitor.de tuto verzi VW Group Connect odmítl. Aktualizujte prosím integraci.",
+      "spritmonitor_no_tank": "Váš účet na Spritmonitor.de nemá žádné vozidlo s elektrickou nádrží. Nejprve tam vozidlo přidejte s palivem Electricity.",
+      "spritmonitor_unreachable": "Spritmonitor.de není dostupný. Zkuste to prosím znovu.",
+      "companion_pair_code_invalid": "Párovací kód musí mít přesně šest číslic.",
+      "companion_pair_address_invalid": "Párovací adresa musí být adresa IPv4 s portem, například 192.168.1.9:37215.",
+      "companion_pair_failed": "Párování se nezdařilo. Zkontrolujte, že je na telefonu otevřená obrazovka párování s novým kódem, že není již připojen žádný telefon a že je doplněk ADB Bridge aktuální. Více ukazuje senzor stavu doplňku."
     },
     "abort": {
       "not_volkswagen": "Tento kanál je dostupný pouze pro Volkswagen.",
@@ -699,6 +754,18 @@
       },
       "next_charging_time": {
         "name": "Další Nabíjení"
+      },
+      "eu_data_act_profile_current": {
+        "name": "Nabíjecí proud profilů (EU Data Act)"
+      },
+      "eu_data_act_profiles": {
+        "name": "Podrobnosti nabíjecích profilů (EU Data Act)"
+      },
+      "eu_data_act_timer_slots": {
+        "name": "Hlášené časovače a nabíjecí okna (EU Data Act)"
+      },
+      "eu_data_act_profile_soc": {
+        "name": "Hlášené nabíjecí profily (EU Data Act)"
       },
       "charging_profiles_count": {
         "name": "Počet Profilů"
@@ -1206,6 +1273,15 @@
       "charge_time_display": {
         "name": "Detaily doby nabíjení"
       },
+      "eu_data_act_cruising_ranges": {
+        "name": "Hlášené dojezdy motorů (EU Data Act)"
+      },
+      "eu_data_act_plug_details": {
+        "name": "Hlášené stavy nabíjecích konektorů (EU Data Act)"
+      },
+      "eu_data_act_consumption_values": {
+        "name": "Hlášené hodnoty spotřeby (EU Data Act)"
+      },
       "charging_plug1_flap_lock_state": {
         "name": "Zámek dvířek nabíjení 1"
       },
@@ -1499,6 +1575,45 @@
       },
       "cyclic_trip_distance_km": {
         "name": "Vzdálenost od posledního tankování"
+      },
+      "cyclic_trip_avg_speed_kmh": {
+        "name": "Prům. rychlost od posledního tankování"
+      },
+      "cyclic_trip_duration_min": {
+        "name": "Doba jízdy od posledního tankování"
+      },
+      "cyclic_trip_start_mileage_km": {
+        "name": "Stav tachometru při tankování"
+      },
+      "cyclic_trip_avg_fuel_consumption_l_100km": {
+        "name": "Prům. spotřeba paliva od posledního tankování"
+      },
+      "cyclic_trip_avg_electric_consumption_kwh_100km": {
+        "name": "Prům. spotřeba elektřiny od posledního tankování"
+      },
+      "cyclic_trip_avg_aux_consumption_kwh_100km": {
+        "name": "Prům. spotřeba pomocných spotřebičů od posledního tankování"
+      },
+      "cyclic_trip_avg_gas_consumption_kg_100km": {
+        "name": "Prům. spotřeba plynu od posledního tankování"
+      },
+      "cyclic_trip_avg_recuperation_kwh_100km": {
+        "name": "Prům. rekuperace od posledního tankování"
+      },
+      "cyclic_trip_range_gain_km": {
+        "name": "Získaný dojezd od posledního tankování"
+      },
+      "cyclic_trip_zero_emission_km": {
+        "name": "Bezemisní vzdálenost od posledního tankování"
+      },
+      "terminal_state": {
+        "name": "Stav svorek"
+      },
+      "terminal_15_state": {
+        "name": "Svorka 15 (zapalování)"
+      },
+      "terminal_s_state": {
+        "name": "Svorka S (příslušenství)"
       },
       "climatisation_duration_raw": {
         "name": "Doba klimatizace (nezpracovaná)"
@@ -1895,6 +2010,19 @@
       },
       "outside_temp_sensor_status": {
         "name": "Stav snímače venkovní teploty"
+      },
+      "companion_addon_status": {
+        "name": "Stav doplňku ADB Bridge",
+        "state": {
+          "connected": "Telefon připojen",
+          "pairing": "Párování",
+          "needs_address": "Vyžaduje adresu pro párování",
+          "pairing_failed": "Párování selhalo",
+          "starting": "Spouštění",
+          "adb_error": "Chyba ADB",
+          "waiting_for_phone": "Čeká na telefon",
+          "unreachable": "Doplněk nedostupný"
+        }
       }
     },
     "binary_sensor": {
@@ -2341,6 +2469,18 @@
       "climatisation_switch": {
         "name": "Klimatizace"
       },
+      "climate_seat_fl": {
+        "name": "Přední levé sedadlo"
+      },
+      "climate_seat_fr": {
+        "name": "Přední pravé sedadlo"
+      },
+      "climate_seat_rl": {
+        "name": "Zadní levé sedadlo"
+      },
+      "climate_seat_rr": {
+        "name": "Zadní pravé sedadlo"
+      },
       "charging_switch": {
         "name": "Nabíjení"
       },
@@ -2641,7 +2781,7 @@
     },
     "terms_and_conditions": {
       "title": "Přijmout podmínky — {brand}",
-      "description": "Pro účet {brand} ({username}) jsou nové obchodní podmínky.\n\n1. Otevřete aplikaci {brand}\n2. Přihlaste se a přijměte podmínky\n3. Restartujte Home Assistant"
+      "description": "Pro účet {username} značky {brand} je třeba přijmout podmínky. V aplikaci a na datovém portálu se potvrzují zvlášť.\n\n1. Otevřete aplikaci {brand}, přihlaste se a přijměte podmínky, pokud se zobrazí.\n2. V prohlížeči se přihlaste ke stejnému účtu na datovém portálu a přijměte podmínky i tam. Portál je může vyžadovat, i když už aplikace nic nezobrazuje.\n3. Znovu načtěte integraci."
     },
     "marketing_consent": {
       "title": "Vyžadován souhlas — {brand}",
@@ -2767,7 +2907,11 @@
     },
     "stale_data": {
       "title": "{car}: data vozidla se neaktualizovala {age} h",
-      "description": "Poslední data, která vaše auto nahlásilo, byla zaznamenána zhruba **před {age} hodinami**, přestože samotné dotazování stále probíhá úspěšně. Můžou za tím být dvě věci: auto je nejspíš jen zaparkované a spí (normální stav — není třeba nic dělat), nebo zdroj, ze kterého se čte, přestal dodávat čerstvé hodnoty.\n\nHodnoty, které teď vidíš, jsou poslední známé, ne aktuální.\n\n**Pokud se toto auto čte přes portál EU Data Act** (řekne ti to senzor zdroje dat), běžná příčina je vypršený datový tok: otevři `eu-data-act.vwgroup-datahub.com` a zkontroluj, že průběžný 15minutový požadavek pro *toto* auto tam pořád je. Nový zakládej jen tehdy, když zmizel — fungujicí požadavek nech být.\n\n**Pokud se čte přes značkový kanál**, není co přidávat: auto samo se od té doby neozvalo.\n\nToto upozornění zmizí samo ve chvíli, kdy dorazí čerstvější údaj."
+      "description": "Poslední data, která vaše auto nahlásilo, byla zaznamenána zhruba **před {age} hodinami**, přestože samotné dotazování stále probíhá úspěšně. Toto stáří vychází z času zaznamenání údaje `{field}` (zdroj: {source}). Můžou za tím být dvě věci: auto je nejspíš jen zaparkované a spí (normální stav — není třeba nic dělat), nebo zdroj, ze kterého se čte, přestal dodávat čerstvé hodnoty.\n\nHodnoty, které teď vidíš, jsou poslední známé, ne aktuální.\n\n**Pokud se toto auto čte přes portál EU Data Act** (řekne ti to senzor zdroje dat), běžná příčina je vypršený datový tok: otevři `eu-data-act.vwgroup-datahub.com` a zkontroluj, že průběžný 15minutový požadavek pro *toto* auto tam pořád je. Nový zakládej jen tehdy, když zmizel — fungujicí požadavek nech být.\n\n**Pokud se čte přes značkový kanál**, není co přidávat: auto samo se od té doby neozvalo.\n\nToto upozornění zmizí samo ve chvíli, kdy dorazí čerstvější údaj."
+    },
+    "stale_data_signin": {
+      "title": "{car}: data vozidla se neaktualizovala {age} h",
+      "description": "Poslední data tvého vozidla byla zaznamenána přibližně před **{age} hodinami**, přestože integrace stále úspěšně načítá data. Toto stáří vychází z času zaznamenání údaje `{field}` (zdroj: {source}).\n\nIntegrace se naposledy přihlásila k tvému účtu přes záložní přihlášení, protože primární přihlášení selhalo (stav HTTP: {status}). Hodnoty, které vidíš, jsou poslední známé, nikoli aktuální.\n\nZaparkované vozidlo také nehlásí nic nového, což je normální. Co můžeš zkusit: znovu načíst záznam integrace a v aplikaci značky zkontrolovat, zda na tvé schválení nečekají podmínky nebo souhlasy. Pokud přihlášení stále selhává, založ issue a přilož ladicí protokol.\n\nToto upozornění zmizí samo, jakmile dorazí novější údaj."
     },
     "historical_timeout": {
       "title": "{vin}: jednorázový historický export nebyl dokončen",
@@ -2810,6 +2954,10 @@
           "entry_gone": "Tento záznam integrace již neexistuje."
         }
       }
+    },
+    "maintainer_notice": {
+      "title": "{title}",
+      "description": "{description}"
     }
   },
   "services": {

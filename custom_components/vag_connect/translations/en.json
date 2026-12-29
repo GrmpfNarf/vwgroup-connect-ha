@@ -19,7 +19,8 @@
           "password": "Password",
           "spin": "S-PIN",
           "country": "Region (Volkswagen US/Canada only)",
-          "scan_interval": "Update Interval"
+          "scan_interval": "Update Interval",
+          "enable_mbb_commands": "Enable durable two-way commands (MBB) — Car-Net Volkswagen / legacy Audi"
         }
       },
       "mfa": {
@@ -184,6 +185,17 @@
           "spin": "Your Audi S-PIN — the code you use for remote lock/unlock."
         }
       },
+      "audi_headless": {
+        "title": "Sign in with {brand}",
+        "description": "Enter your {brand} account email and password. The sign-in happens directly — no browser window to open and no address to paste. If {brand} shows a captcha or an extra security screen, you are handed to the browser sign-in automatically. Your password is used only for this sign-in and is not stored.",
+        "data": {
+          "username": "Email",
+          "password": "Password"
+        },
+        "data_description": {
+          "username": "The email address of your {brand} account."
+        }
+      },
       "auth0": {
         "title": "Sign in with {brand} in the browser",
         "description": "{note}This integration can no longer sign in to {brand} with email and password alone — the final step now needs a device check only the official app can pass. The brand's own login page still works:\n\n1. Open this link, preferably in a private browser window: [{authorization_url}]({authorization_url})\n2. Sign in with your {brand} account.\n3. Your browser is then sent to a callback address that cannot load. **That connection error is expected.**\n4. Copy the complete address from the browser's address bar — or, if the browser shows none, the code value from it — and paste it below.\n\nThe link belongs to this attempt only; if it fails, a new one is shown.",
@@ -279,6 +291,7 @@
           "battery_nominal_kwh": "Battery nameplate capacity (kWh, for State of Health)",
           "fuel_tank_capacity": "Fuel tank capacity (litres, for fuel level %)",
           "stale_threshold_hours": "Data stale after (hours)",
+          "confirm_timeout_s": "Command confirmation timeout (seconds)",
           "enable_reverse_geocoding": "Reverse Geocoding (parking address)",
           "read_only_mode": "Read-only Mode",
           "companion_wake_sleep": "Companion: wake screen to poll, sleep after",
@@ -303,6 +316,8 @@
           "abrp_api_key": "ABRP api_key (developer key)",
           "abrp_user_token": "ABRP token (per vehicle)",
           "keep_raw_datasets": "Keep raw EU Data Act datasets (diagnostics)",
+          "cache_render_images": "Save copies of the car pictures for dashboard cards (/local/vehicles)",
+          "show_maintainer_notices": "Show notices from the project",
           "auto_utility_meters": "Auto-create monthly meters (charged energy, mileage)",
           "test_cohort": "Help improve VW Group Connect (opt-in test cohort)",
           "vwde_cred_relogin": "Volkswagen.de: re-login with your stored password when the web session dies",
@@ -310,10 +325,13 @@
           "skoda_official_api_key": "Škoda official API key — adds the official manufacturer API as a live data source (and failover)",
           "clear_skoda_official_key": "Clear the stored Škoda official API key (a fresh one is created automatically if your login supports it)",
           "skoda_official_mode": "Škoda official-API source mode",
-          "switch_vwde_only": "Switch this entry to Volkswagen.de only (one-way, read-only)"
+          "switch_vwde_only": "Switch this entry to Volkswagen.de only (one-way, read-only)",
+          "spritmonitor_setup": "Set up the Spritmonitor.de charging log",
+          "companion_pair": "Pair the companion phone with the add-on"
         },
         "data_description": {
           "stale_threshold_hours": "How old the car's own capture time may get before \"Data stale\" and the portal health state \"Stale\" switch on. Default 24 hours, range 1 to 168. It never drops below 8 update intervals. The stale-data repair keeps its own 72-hour floor, so a lower value does not raise it earlier.",
+          "confirm_timeout_s": "How long to wait for the car to confirm a lock, unlock, climate or charge command before it is reported as unconfirmed. Default 30 seconds, range 15 to 300. The command still returns the moment the car confirms or rejects it, and is never resent — raising this only lengthens the wait for a car that is slow to wake.",
           "scan_interval": "How often data is fetched (minutes). Minimum: 3.",
           "spin": "S-PIN for door locking. App → Security → S-PIN.",
           "enable_reverse_geocoding": "Sends parking GPS to OpenStreetMap Nominatim to resolve street/city. Off by default for privacy.",
@@ -331,9 +349,12 @@
           "abrp_user_token": "The 'Generic' token from the ABRP app: Settings -> your car -> Live Data. Never logged.",
           "vweu_device_grant": "Volkswagen only, BETA. Adds two-way control (lock/unlock, climate, charging) and live CARIAD reads by signing in with your Volkswagen ID. Volkswagen only issues a 1-hour token here, so your password is stored to renew it automatically — it is sent only to Volkswagen's own login server and is never written to logs or diagnostics. If you would rather not store a password, use the read-only channels instead. Ticking this opens the sign-in step.",
           "keep_raw_datasets": "Only useful on the EU Data Act portal channel. When on, the last few raw dataset ZIPs the portal delivers are kept on disk (under .storage, per vehicle and size-capped) so a wrong or missing value can be reproduced from the exact bytes your car sent. These files contain your GPS, VIN and telemetry, so it is off by default; turn it on only while troubleshooting.",
+          "cache_render_images": "Off by default. When on, copies of the car pictures are saved in the www/vehicles folder of your Home Assistant, so your own dashboard cards can show them at /local/vehicles/. Home Assistant serves that folder without any login, so anyone who can reach your Home Assistant can open these files. The car picture entities do not need the copies and work either way. When off, nothing is saved and copies this integration saved earlier are removed. A change takes effect after the integration reloads or Home Assistant restarts.",
+          "show_maintainer_notices": "Shows notices from the project as Repairs cards, for example when an update fixes a broken sign-in. The signed list is fetched from this project's GitHub repository about twice a day, after Home Assistant starts, and when you switch this on, change an entry's brand, or add, remove, enable or disable an entry. No data from the integration is sent; GitHub sees your IP address and the time. Turning this off on any entry turns it off for all entries.",
           "auto_utility_meters": "Off by default. When on, the integration creates Home Assistant utility_meter helpers that total your charged energy and mileage per calendar month, one per vehicle. The toggle only appears when a matching source sensor already exists. These are permanent helpers: switching this back off stops new ones being created but does not delete the ones already made — remove those under Settings → Devices & Services → Helpers.",
           "test_cohort": "Off by default. Turn this on to let the integration try experimental reads on your car — such as the ongoing attempt to recover GPS location for Volkswagen EU cars — and occasionally show a dismissible notification asking you to share a diagnostics file so a new capability can be confirmed for your model. 5.2.1+: no VIN, GPS, tokens or email is ever included. Older versions did not strip the volkswagen.de session cookies or the account tokens, so update before you attach a file. It is how new features get unlocked for your car and everyone driving the same model, and you can switch it off again at any time.",
-          "vwde_cred_relogin": "Off by default. Only affects the Volkswagen.de read channel. When the silent session resume fails, the integration signs back in with the password you already stored instead of asking you to re-add the channel. This can make Volkswagen send at most one email code every 15 minutes; if a code is required it cannot be entered automatically, so you will be asked to re-add the channel."
+          "vwde_cred_relogin": "Off by default. Only affects the Volkswagen.de read channel. When the silent session resume fails, the integration signs back in with the password you already stored instead of asking you to re-add the channel. This can make Volkswagen send at most one email code every 15 minutes; if a code is required it cannot be entered automatically, so you will be asked to re-add the channel.",
+          "spritmonitor_setup": "Files each finished charging session as an entry in your vehicle's logbook on Spritmonitor.de. Nothing is sent until you choose a Spritmonitor vehicle for a car in the next steps."
         }
       },
       "add_vwde": {
@@ -406,6 +427,33 @@
       "switch_vwde_only": {
         "title": "Switch to Volkswagen.de only",
         "description": "This entry will read only from volkswagen.de, using the saved volkswagen.de login. The other channels, such as the EU Data Act portal, are switched off. The entry becomes read-only: remote commands are no longer available. Your cars and entities stay the same.\n\nThis cannot be undone here. To go back, add the portal channel again or set the entry up again. This cannot be undone here: to go back to the EU Data Act portal as the main channel, add the entry again."
+      },
+      "spritmonitor": {
+        "title": "Spritmonitor.de charging log",
+        "description": "Enter an API token from Spritmonitor.de (Change password → API Access Tokens → Create new token). Leave it empty to stop sending for every car.\n\nSent for each finished charging session: date, odometer, energy in kWh, charge level at the end, charging duration and AC/DC. No location and no VIN.",
+        "data": {
+          "spritmonitor_token": "API token"
+        }
+      },
+      "spritmonitor_vehicle": {
+        "title": "Spritmonitor.de charging log: vehicle",
+        "description": "Choose a car and the Spritmonitor vehicle its charges go to. Sending starts with the next charge; earlier charges are not sent. For another car, open this step again.",
+        "data": {
+          "vehicle": "Car",
+          "spritmonitor_send": "Send this car's charges",
+          "spritmonitor_vehicle": "Spritmonitor vehicle"
+        },
+        "data_description": {
+          "spritmonitor_vehicle": "Only vehicles with an electricity tank are listed. Set the vehicle's battery capacity on Spritmonitor.de (Edit vehicle → Battery capacity), otherwise charges are stored without their charge level."
+        }
+      },
+      "companion_pair": {
+        "title": "Pair the companion phone",
+        "description": "Enter the six-digit pairing code from the phone's Wireless debugging screen (Developer options → Wireless debugging → Pair device with pairing code). If the add-on watches more than one phone, also give the pairing address shown there as IP:port. After you submit, watch the Companion add-on status sensor for the progress. The code is used once and is never stored.",
+        "data": {
+          "pairing_code": "Pairing code (six digits)",
+          "pairing_address": "Pairing address (IP:port, optional)"
+        }
       }
     },
     "error": {
@@ -430,7 +478,14 @@
       "portal_interaction_required": "The EU Data Act portal needs a one-time action in your browser or brand app (e.g. accept terms, confirm consent, finish onboarding/region selection) before headless access works. This is NOT a wrong-password problem — open the portal once in a browser, complete the prompt, then try again.",
       "too_many_requests": "Account temporarily suspended (too many login attempts). Please wait 15 minutes.",
       "two_factor_required": "Two-factor authentication required. Sign in manually in the app and confirm the email code.",
-      "upstream_unavailable": "VW backend temporarily unavailable. This is a server-side issue at VW, NOT a credentials problem. Please wait 5–15 minutes and try again. Do NOT reconfigure the integration."
+      "upstream_unavailable": "VW backend temporarily unavailable. This is a server-side issue at VW, NOT a credentials problem. Please wait 5–15 minutes and try again. Do NOT reconfigure the integration.",
+      "spritmonitor_token_refused": "Spritmonitor.de did not accept this API token.",
+      "spritmonitor_app_refused": "Spritmonitor.de refused this version of VW Group Connect. Please update the integration.",
+      "spritmonitor_no_tank": "Your Spritmonitor.de account has no vehicle with an electricity tank. Add the vehicle there first, with the fuel type Electricity.",
+      "spritmonitor_unreachable": "Spritmonitor.de could not be reached. Please try again.",
+      "companion_pair_code_invalid": "The pairing code must be exactly six digits.",
+      "companion_pair_address_invalid": "The pairing address must be an IPv4 address and port, for example 192.168.1.9:37215.",
+      "companion_pair_failed": "The add-on could not pair. Make sure the phone's pairing screen is open with a new code, that no phone is already connected, and that the ADB Bridge add-on is up to date. The Companion add-on status sensor shows more."
     },
     "abort": {
       "not_volkswagen": "This channel is only available for Volkswagen.",
@@ -705,6 +760,18 @@
       },
       "next_charging_time": {
         "name": "Next Charging Time"
+      },
+      "eu_data_act_profile_current": {
+        "name": "Charging Profile Current Modes (EU Data Act)"
+      },
+      "eu_data_act_profiles": {
+        "name": "Charging Profile Details (EU Data Act)"
+      },
+      "eu_data_act_timer_slots": {
+        "name": "Reported Timers and Charging Windows (EU Data Act)"
+      },
+      "eu_data_act_profile_soc": {
+        "name": "Reported Charging Profiles (EU Data Act)"
       },
       "charging_profiles_count": {
         "name": "Charging Profiles Count"
@@ -1206,6 +1273,15 @@
       "charge_time_display": {
         "name": "Charge time details"
       },
+      "eu_data_act_cruising_ranges": {
+        "name": "Reported Engine Ranges (EU Data Act)"
+      },
+      "eu_data_act_plug_details": {
+        "name": "Reported Charging Plug Details (EU Data Act)"
+      },
+      "eu_data_act_consumption_values": {
+        "name": "Reported Consumption Values (EU Data Act)"
+      },
       "charging_plug1_flap_lock_state": {
         "name": "Charge port 1 flap lock"
       },
@@ -1499,6 +1575,45 @@
       },
       "cyclic_trip_distance_km": {
         "name": "Distance since refuelling"
+      },
+      "cyclic_trip_avg_speed_kmh": {
+        "name": "Average speed since refuelling"
+      },
+      "cyclic_trip_duration_min": {
+        "name": "Driving time since refuelling"
+      },
+      "cyclic_trip_start_mileage_km": {
+        "name": "Odometer at refuelling"
+      },
+      "cyclic_trip_avg_fuel_consumption_l_100km": {
+        "name": "Average fuel consumption since refuelling"
+      },
+      "cyclic_trip_avg_electric_consumption_kwh_100km": {
+        "name": "Average electric consumption since refuelling"
+      },
+      "cyclic_trip_avg_aux_consumption_kwh_100km": {
+        "name": "Average auxiliary consumption since refuelling"
+      },
+      "cyclic_trip_avg_gas_consumption_kg_100km": {
+        "name": "Average gas consumption since refuelling"
+      },
+      "cyclic_trip_avg_recuperation_kwh_100km": {
+        "name": "Average recuperation since refuelling"
+      },
+      "cyclic_trip_range_gain_km": {
+        "name": "Range gained since refuelling"
+      },
+      "cyclic_trip_zero_emission_km": {
+        "name": "Zero-emission distance since refuelling"
+      },
+      "terminal_state": {
+        "name": "Terminal status"
+      },
+      "terminal_15_state": {
+        "name": "Ignition terminal (15)"
+      },
+      "terminal_s_state": {
+        "name": "Accessory terminal (S)"
       },
       "climatisation_duration_raw": {
         "name": "Climatisation duration (raw)"
@@ -1895,6 +2010,19 @@
       },
       "outside_temp_sensor_status": {
         "name": "Outside temperature sensor status"
+      },
+      "companion_addon_status": {
+        "name": "Companion add-on status",
+        "state": {
+          "connected": "Phone connected",
+          "pairing": "Pairing",
+          "needs_address": "Needs the pairing address",
+          "pairing_failed": "Pairing failed",
+          "starting": "Starting up",
+          "adb_error": "ADB error",
+          "waiting_for_phone": "Waiting for a phone",
+          "unreachable": "Add-on unreachable"
+        }
       }
     },
     "binary_sensor": {
@@ -2341,6 +2469,18 @@
       "climatisation_switch": {
         "name": "Climate Control"
       },
+      "climate_seat_fl": {
+        "name": "Climate Seat Front Left"
+      },
+      "climate_seat_fr": {
+        "name": "Climate Seat Front Right"
+      },
+      "climate_seat_rl": {
+        "name": "Climate Seat Rear Left"
+      },
+      "climate_seat_rr": {
+        "name": "Climate Seat Rear Right"
+      },
       "charging_switch": {
         "name": "Charging"
       },
@@ -2767,7 +2907,11 @@
     },
     "stale_data": {
       "title": "{car}: vehicle data hasn't refreshed in {age}h",
-      "description": "The last data your car reported was captured about **{age} hours ago**, even though the integration is still polling successfully. Two things can cause this: the car may simply be parked and asleep (normal — nothing to do), or the source it is read from has stopped delivering fresh readings.\n\nThe values you currently see are the last known ones, not live.\n\n**If this car reads through the EU Data Act portal** (its data-source sensor says so), a feed that has lapsed is the usual cause: open `eu-data-act.vwgroup-datahub.com`, and check that the continuous 15-minute request for *this* car is still there. Create one only if it is gone — a request that is working should be left alone.\n\n**If it reads through a brand channel**, there is nothing to re-add: the car itself has not reported since then.\n\nIf your downloads arrive empty or unchanged, the hold-up is on the portal's side rather than yours, and asking for the data again does not help: it can put you further back in their queue.\n\nThis warning auto-clears the moment a fresher reading arrives."
+      "description": "The last data your car reported was captured about **{age} hours ago**, even though the integration is still polling successfully. This age is the capture time of `{field}` (source: {source}). Two things can cause this: the car may simply be parked and asleep (normal — nothing to do), or the source it is read from has stopped delivering fresh readings.\n\nThe values you currently see are the last known ones, not live.\n\n**If this car reads through the EU Data Act portal** (its data-source sensor says so), a feed that has lapsed is the usual cause: open `eu-data-act.vwgroup-datahub.com`, and check that the continuous 15-minute request for *this* car is still there. Create one only if it is gone — a request that is working should be left alone.\n\n**If it reads through a brand channel**, there is nothing to re-add: the car itself has not reported since then.\n\nIf your downloads arrive empty or unchanged, the hold-up is on the portal's side rather than yours, and asking for the data again does not help: it can put you further back in their queue.\n\nThis warning auto-clears the moment a fresher reading arrives."
+    },
+    "stale_data_signin": {
+      "title": "{car}: vehicle data hasn't refreshed in {age}h",
+      "description": "The last data your car reported was captured about **{age} hours ago**, even though the integration is still polling successfully. This age is the capture time of `{field}` (source: {source}).\n\nThe integration last signed in to your account through a fallback sign-in, because the primary sign-in failed (HTTP status: {status}). The values you currently see are the last known ones, not live.\n\nA parked car also reports nothing new, which is normal. What you can try: reload the integration entry, and check in the brand's app whether terms or consents are waiting for your approval. If the sign-in keeps failing, open an issue and attach a debug log.\n\nThis warning auto-clears the moment a fresher reading arrives."
     },
     "historical_timeout": {
       "title": "{vin}: one-time historical export didn't complete",
@@ -2810,6 +2954,10 @@
           "entry_gone": "That integration entry no longer exists."
         }
       }
+    },
+    "maintainer_notice": {
+      "title": "{title}",
+      "description": "{description}"
     }
   },
   "services": {
